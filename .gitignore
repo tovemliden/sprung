@@ -5,3 +5,4 @@
 *.h264
 *.hevc
 .env
+__pycache__/
