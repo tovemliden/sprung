@@ -20,6 +20,29 @@
 //!   15 reconstructed frames (a decoder can compute it too)
 //! * `all`:    `qpel`, global and background
 //!
+//! Series predictors ("delta from a series", not from one frame). The
+//! decoder knows the motion field of every past frame, so from a block's
+//! coded vector it can follow the block's trajectory back through frames
+//! t-1, t-2, t-3, t-4 with no extra side information (block-constant
+//! displacement per step). With x1..x3 the trajectory samples, a predictor is
+//! `w1 x1 + w2 x2 + w3 x3`; each set below also keeps plain copy (`qpel`):
+//! * `avg`:    copy or (x1 + x2) / 2 (temporal noise averaging)
+//! * `extrap`: copy or 2 x1 - x2 (linear trend; the causal 3-frame DCT)
+//! * `dct3d`:  copy or the causal 4-frame temporal DCT: x0 chosen so the
+//!   window [x0..x3] has least energy in its two highest temporal
+//!   frequencies (fixed weights)
+//! * `series`: copy, avg, extrap or dct3d
+//! * `back`:   copy or backward-adaptive least squares: weights fitted per
+//!   block on the decoded history only (predict x1 from x2..x4), then
+//!   applied to x1..x3. No side information.
+//! * `lsq`:    copy or least-squares weights fitted on the current block,
+//!   quantized to 1/32 and sent (entropy of the weights counted)
+//! * `oracle`: as `lsq` but unquantized and free: an optimistic bound on any
+//!   3-tap linear predictor along the trajectory
+//! * `oracle_ms`: as `oracle`, but the x2 and x3 positions are also refined
+//!   by a quarter-pel search against the current block (free): a bound for
+//!   perfectly aligned 3-frame linear prediction
+//!
 //! Also reported: `gauss`, the Gaussian reverse water-filling rate of the
 //! run's own residual components at its achieved distortion.
 //!
@@ -50,6 +73,14 @@ enum Pred {
     Global,
     Bg,
     All,
+    Avg,
+    Extrap,
+    Dct3d,
+    Series,
+    Back,
+    Lsq,
+    Oracle,
+    OracleMs,
 }
 
 impl Pred {
@@ -61,6 +92,14 @@ impl Pred {
             "global" => Pred::Global,
             "bg" => Pred::Bg,
             "all" => Pred::All,
+            "avg" => Pred::Avg,
+            "extrap" => Pred::Extrap,
+            "dct3d" => Pred::Dct3d,
+            "series" => Pred::Series,
+            "back" => Pred::Back,
+            "lsq" => Pred::Lsq,
+            "oracle" => Pred::Oracle,
+            "oracle_ms" => Pred::OracleMs,
             _ => panic!("unknown predictor {s}"),
         }
     }
@@ -72,6 +111,14 @@ impl Pred {
             Pred::Global => "global",
             Pred::Bg => "bg",
             Pred::All => "all",
+            Pred::Avg => "avg",
+            Pred::Extrap => "extrap",
+            Pred::Dct3d => "dct3d",
+            Pred::Series => "series",
+            Pred::Back => "back",
+            Pred::Lsq => "lsq",
+            Pred::Oracle => "oracle",
+            Pred::OracleMs => "oracle_ms",
         }
     }
     fn subpel(self) -> bool {
@@ -82,6 +129,80 @@ impl Pred {
     }
     fn bg(self) -> bool {
         matches!(self, Pred::Bg | Pred::All)
+    }
+    /// Fixed-weight series modes this predictor set may use.
+    fn fixed_modes(self) -> &'static [Mode] {
+        match self {
+            Pred::Avg => &[Mode::Avg],
+            Pred::Extrap => &[Mode::Extrap],
+            Pred::Dct3d => &[Mode::Dct3d],
+            Pred::Series => &[Mode::Avg, Mode::Extrap, Mode::Dct3d],
+            _ => &[],
+        }
+    }
+    fn series(self) -> bool {
+        matches!(self, Pred::Avg | Pred::Extrap | Pred::Dct3d | Pred::Series | Pred::Back | Pred::Lsq | Pred::Oracle | Pred::OracleMs)
+    }
+}
+
+/// Causal temporal-DCT weights: for the window [x0, x1, .., x(n-1)] (x0 the
+/// new sample), the x0 that minimises the energy of the orthonormal DCT-II
+/// coefficients k >= keep, as weights on x1..x(n-1).
+fn dct_extrap_weights(n: usize, keep: usize) -> [f32; 3] {
+    let g = |k: usize, i: usize| {
+        let a = if k == 0 { (1.0 / n as f64).sqrt() } else { (2.0 / n as f64).sqrt() };
+        a * (std::f64::consts::PI * (2 * i + 1) as f64 * k as f64 / (2 * n) as f64).cos()
+    };
+    let den: f64 = (keep..n).map(|k| g(k, 0).powi(2)).sum();
+    let mut w = [0f32; 3];
+    for i in 1..n {
+        w[i - 1] = (-(keep..n).map(|k| g(k, 0) * g(k, i)).sum::<f64>() / den) as f32;
+    }
+    w
+}
+
+/// Solve the 3x3 system `a w = b` (Gaussian elimination, partial pivoting).
+fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
+    let mut m: [[f64; 4]; 3] = std::array::from_fn(|i| [a[i][0], a[i][1], a[i][2], b[i]]);
+    for i in 0..3 {
+        let p = (i..3).max_by(|&x, &y| m[x][i].abs().total_cmp(&m[y][i].abs()))?;
+        m.swap(i, p);
+        if m[i][i].abs() < 1e-9 {
+            return None;
+        }
+        for r in 0..3 {
+            if r != i {
+                let f = m[r][i] / m[i][i];
+                for c in 0..4 {
+                    m[r][c] -= f * m[i][c];
+                }
+            }
+        }
+    }
+    Some([m[0][3] / m[0][0], m[1][3] / m[1][1], m[2][3] / m[2][2]])
+}
+
+/// Ridge least squares: weights w minimising |y - X w|^2 + rho |w - copy|^2,
+/// copy = (1, 0, 0), over samples (x, y). `rho` is relative to the mean
+/// diagonal of X'X.
+fn lsq3(xs: &[[f32; 3]], ys: &[f32], rho: f64) -> [f32; 3] {
+    let (mut a, mut b) = ([[0f64; 3]; 3], [0f64; 3]);
+    for (x, &y) in xs.iter().zip(ys) {
+        for i in 0..3 {
+            for j in 0..3 {
+                a[i][j] += x[i] as f64 * x[j] as f64;
+            }
+            b[i] += x[i] as f64 * y as f64;
+        }
+    }
+    let r = rho * (a[0][0] + a[1][1] + a[2][2]) / 3.0 + 1e-6;
+    for i in 0..3 {
+        a[i][i] += r;
+    }
+    b[0] += r;
+    match solve3(a, b) {
+        Some(w) => [w[0] as f32, w[1] as f32, w[2] as f32],
+        None => [1.0, 0.0, 0.0],
     }
 }
 
@@ -254,6 +375,17 @@ enum Mode {
     Mv,
     Global,
     Bg,
+    Avg,
+    Extrap,
+    Dct3d,
+    Back,
+    Lsq,
+}
+
+impl Mode {
+    fn uses_mv(self) -> bool {
+        !matches!(self, Mode::Global | Mode::Bg)
+    }
 }
 
 struct Run {
@@ -269,6 +401,8 @@ struct Run {
     mode_counts: HashMap<Mode, u64>,
     mvd_counts: HashMap<(i32, i32), u64>,
     global_bits: f64,
+    /// Sent least-squares weights: (tap, weight in 1/32 minus copy).
+    wq_counts: HashMap<(usize, i32), u64>,
 }
 
 fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
@@ -286,9 +420,13 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
         mode_counts: HashMap::new(),
         mvd_counts: HashMap::new(),
         global_bits: 0.0,
+        wq_counts: HashMap::new(),
     };
     let lambda = q;
+    let w_dct3d = dct_extrap_weights(4, 2);
     let mut recon: Vec<Frame> = vec![frames[0].clone()];
+    // Motion field of each coded frame (towards its previous frame), quarter-pel.
+    let mut mv_fields: Vec<Vec<(i32, i32)>> = vec![Vec::new()];
     for t in 1..frames.len() {
         let cur = &frames[t];
         let refr = &recon[t - 1];
@@ -393,6 +531,93 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
                 }
                 let _ = int_sad[my * mbw + mx];
                 let mut mode = Mode::Mv;
+
+                // Trajectory: (frame, displacement in luma pixels) for x1..x4.
+                let mut traj = [(t - 1, (mv.0 as f32 / 4.0, mv.1 as f32 / 4.0)); 4];
+                let mut weights = [1.0f32, 0.0, 0.0];
+                if pred.series() {
+                    for k in 1..4 {
+                        let (f, d) = traj[k - 1];
+                        traj[k] = if f == 0 {
+                            traj[k - 1]
+                        } else {
+                            let px = ((bx as f32 + 8.0 + d.0) / 16.0).floor().clamp(0.0, (mbw - 1) as f32) as usize;
+                            let py = ((by as f32 + 8.0 + d.1) / 16.0).floor().clamp(0.0, (mbh - 1) as f32) as usize;
+                            let m = mv_fields[f][py * mbw + px];
+                            (f - 1, (d.0 + m.0 as f32 / 4.0, d.1 + m.1 as f32 / 4.0))
+                        };
+                    }
+                    if pred == Pred::OracleMs {
+                        for k in 1..3 {
+                            let (f, d0) = traj[k];
+                            let cost = |d: (f32, f32)| -> f32 {
+                                (0..256)
+                                    .map(|i| (sample(&recon[f].y, (bx + i % 16) as f32 + d.0, (by + i / 16) as f32 + d.1) - src_y[i]).abs())
+                                    .sum()
+                            };
+                            let mut best = (cost(d0), d0);
+                            for step in [1.0f32, 0.5, 0.25] {
+                                let c0 = best.1;
+                                for dy in -1..=1 {
+                                    for dx in -1..=1 {
+                                        let d = (c0.0 + dx as f32 * step, c0.1 + dy as f32 * step);
+                                        let c = cost(d);
+                                        if c < best.0 {
+                                            best = (c, d);
+                                        }
+                                    }
+                                }
+                            }
+                            traj[k] = (f, best.1);
+                        }
+                    }
+                    let xs: Vec<[f32; 256]> = traj
+                        .iter()
+                        .map(|&(f, d)| {
+                            std::array::from_fn(|i| sample(&recon[f].y, (bx + i % 16) as f32 + d.0, (by + i / 16) as f32 + d.1))
+                        })
+                        .collect();
+                    let combine = |w: [f32; 3]| -> [f32; 256] {
+                        std::array::from_fn(|i| w[0] * xs[0][i] + w[1] * xs[1][i] + w[2] * xs[2][i])
+                    };
+                    let mut cands: Vec<(Mode, [f32; 3], f32)> = Vec::new();
+                    for &m in pred.fixed_modes() {
+                        let w = match m {
+                            Mode::Avg => [0.5, 0.5, 0.0],
+                            Mode::Extrap => [2.0, -1.0, 0.0],
+                            _ => w_dct3d,
+                        };
+                        cands.push((m, w, 0.0));
+                    }
+                    let taps = |a: usize| -> Vec<[f32; 3]> { (0..256).map(|i| [xs[a][i], xs[a + 1][i], xs[a + 2][i]]).collect() };
+                    match pred {
+                        Pred::Back => cands.push((Mode::Back, lsq3(&taps(1), &xs[0], 0.05), 0.0)),
+                        Pred::Lsq | Pred::Oracle | Pred::OracleMs => {
+                            let w = lsq3(&taps(0), &src_y, 1e-4);
+                            if pred != Pred::Lsq {
+                                cands.push((Mode::Lsq, w, 0.0));
+                            } else {
+                                let wq: [f32; 3] = std::array::from_fn(|k| (w[k] * 32.0).round() / 32.0);
+                                let bits: f32 = (0..3).map(|k| est_bits((wq[k] * 32.0) as i32 - if k == 0 { 32 } else { 0 })).sum();
+                                cands.push((Mode::Lsq, wq, bits));
+                            }
+                        }
+                        _ => {}
+                    }
+                    for (m, w, extra) in cands {
+                        let p = combine(w);
+                        let cost = mv_cost(mv, &p) + lambda * (1.0 + extra);
+                        if cost < best_cost {
+                            (best_cost, best_pred, mode, weights) = (cost, p, m, w);
+                        }
+                    }
+                    if mode == Mode::Lsq && pred == Pred::Lsq {
+                        for k in 0..3 {
+                            let v = (weights[k] * 32.0).round() as i32 - if k == 0 { 32 } else { 0 };
+                            *run.wq_counts.entry((k, v)).or_default() += 1;
+                        }
+                    }
+                }
                 if pred.global() {
                     let p: [f32; 256] = std::array::from_fn(|i| {
                         let (x, y) = affine.map((bx + i % 16) as f32, (by + i / 16) as f32);
@@ -413,7 +638,7 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
                 let _ = best_cost;
                 *run.mode_counts.entry(mode).or_default() += 1;
                 match mode {
-                    Mode::Mv => {
+                    m if m.uses_mv() => {
                         *run.mvd_counts.entry((mv.0 - mvp.0, mv.1 - mvp.1)).or_default() += 1;
                         mvs[my * mbw + mx] = mv;
                     }
@@ -421,7 +646,7 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
                         let (x, y) = affine.map(bx as f32 + 8.0, by as f32 + 8.0);
                         mvs[my * mbw + mx] = (((x - bx as f32 - 8.0) * 4.0).round() as i32, ((y - by as f32 - 8.0) * 4.0).round() as i32);
                     }
-                    Mode::Bg => mvs[my * mbw + mx] = (0, 0),
+                    _ => mvs[my * mbw + mx] = (0, 0),
                 }
 
                 // Chroma predictions for the chosen mode.
@@ -435,11 +660,18 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
                         let (x, y) = ((cx0 + i % 8) as f32, (cy0 + i / 8) as f32);
                         match mode {
                             Mode::Mv => sample(rp, x + mv.0 as f32 / 8.0, y + mv.1 as f32 / 8.0),
+                            m if m.uses_mv() => (0..3)
+                                .map(|k| {
+                                    let (f, d) = traj[k];
+                                    let pl = if plane == 1 { &recon[f].u } else { &recon[f].v };
+                                    weights[k] * sample(pl, x + d.0 / 2.0, y + d.1 / 2.0)
+                                })
+                                .sum(),
                             Mode::Global => {
                                 let (u, v) = affine.map_chroma(x, y);
                                 sample(rp, u, v)
                             }
-                            Mode::Bg => bgp.unwrap().at(cx0 + i % 8, cy0 + i / 8) as f32,
+                            _ => bgp.unwrap().at(cx0 + i % 8, cy0 + i / 8) as f32,
                         }
                     })
                 };
@@ -506,6 +738,7 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
             }
         }
         recon.push(rec);
+        mv_fields.push(mvs);
     }
     run
 }
@@ -533,7 +766,10 @@ fn main() {
             let side = entropy_bits(r.mvd_counts.values().copied())
                 + mode_bits
                 + entropy_bits(r.class_counts.iter().copied())
-                + r.global_bits;
+                + r.global_bits
+                + (0..3)
+                    .map(|k| entropy_bits(r.wq_counts.iter().filter(|e| e.0.0 == k).map(|e| *e.1)))
+                    .sum::<f64>();
             let mse: Vec<f64> = (0..3).map(|p| r.sse[p] / r.pixels[p] as f64).collect();
             let mut gauss = 0.0;
             for p in 0..3 {
@@ -545,7 +781,16 @@ fn main() {
                 gauss += waterfill(&comps, r.sse[p]);
             }
             let modes: Vec<String> =
-                [(Mode::Mv, "mv"), (Mode::Global, "global"), (Mode::Bg, "bg")]
+                [
+                    (Mode::Mv, "mv"),
+                    (Mode::Global, "global"),
+                    (Mode::Bg, "bg"),
+                    (Mode::Avg, "avg"),
+                    (Mode::Extrap, "extrap"),
+                    (Mode::Dct3d, "dct3d"),
+                    (Mode::Back, "back"),
+                    (Mode::Lsq, "lsq"),
+                ]
                     .iter()
                     .map(|(m, n)| format!("\"{n}\":{}", r.mode_counts.get(m).copied().unwrap_or(0)))
                     .collect();
