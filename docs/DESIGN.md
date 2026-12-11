@@ -1,6 +1,6 @@
 # sprung: design notes
 
-Status: **phase 1a** done (intra-only codec v0 works end to end); strategy study, rate bounds and first Lean proofs done. Everything below
+Status: **phase 1a** done (intra-only codec v0 works end to end); strategy study, rate bounds, first Lean proofs and the closed-loop prediction ladder ([ladder.md](ladder.md)) done. Everything below
 the "Decisions" heading is a proposal backed by the measurements in
 [phase0-results.md](phase0-results.md), not a frozen spec.
 

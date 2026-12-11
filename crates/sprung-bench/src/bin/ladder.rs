@@ -1,0 +1,561 @@
+//! Closed-loop "model codec" ladder: what is each prediction tool worth?
+//!
+//! For a quantizer step `q`, every P-frame is coded against the codec's own
+//! reconstruction of the previous frame (closed loop, as a real decoder
+//! would see it). Per 16x16 macroblock a predictor is chosen; the residual
+//! (luma 4x 8x8, chroma 1x 8x8 per plane) is DCT'd (orthonormal), quantized
+//! with step `q` (deadzone rounding 1/3), and reconstructed. Rate = ideal
+//! entropy of a coded-block flag per (plane, class) + of the quantized levels
+//! of coded blocks per component (plane, 8 macroblock energy classes,
+//! frequency) + side information at empirical entropy (block modes, motion
+//! vector differences vs a median predictor, classes, 6x16 bits per frame of
+//! global motion parameters). Frame 0 is taken as perfectly known.
+//!
+//! Predictor sets (each adds to the previous where noted):
+//! * `zero`:   previous reconstruction, no motion
+//! * `int`:    integer motion vector, full search +-16
+//! * `qpel`:   `int` refined to quarter-pel (bilinear interpolation)
+//! * `global`: `qpel` or a per-frame affine (global) motion model
+//! * `bg`:     `qpel` or a background reference: per-pixel median of the last
+//!   15 reconstructed frames (a decoder can compute it too)
+//! * `all`:    `qpel`, global and background
+//!
+//! Also reported: `gauss`, the Gaussian reverse water-filling rate of the
+//! run's own residual components at its achieved distortion.
+//!
+//! `ladder <clip.y4m> <pred,pred,...> <q,q,...>`, JSON lines out.
+
+#![allow(clippy::needless_range_loop)]
+
+use sprung::y4m::Y4mReader;
+use sprung::{Frame, Plane};
+use sprung_kernels::cpu::features;
+use sprung_kernels::sad::sad16x16_for;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufReader;
+
+const CLASSES: usize = 8;
+const COMPS: usize = 3 * CLASSES * 64;
+const LMAX: i64 = 255;
+const WIDTH: usize = 2 * LMAX as usize + 1;
+const BG_WINDOW: usize = 15;
+const DEADZONE: f32 = 1.0 / 3.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pred {
+    Zero,
+    Int,
+    Qpel,
+    Global,
+    Bg,
+    All,
+}
+
+impl Pred {
+    fn parse(s: &str) -> Pred {
+        match s {
+            "zero" => Pred::Zero,
+            "int" => Pred::Int,
+            "qpel" => Pred::Qpel,
+            "global" => Pred::Global,
+            "bg" => Pred::Bg,
+            "all" => Pred::All,
+            _ => panic!("unknown predictor {s}"),
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Pred::Zero => "zero",
+            Pred::Int => "int",
+            Pred::Qpel => "qpel",
+            Pred::Global => "global",
+            Pred::Bg => "bg",
+            Pred::All => "all",
+        }
+    }
+    fn subpel(self) -> bool {
+        !matches!(self, Pred::Zero | Pred::Int)
+    }
+    fn global(self) -> bool {
+        matches!(self, Pred::Global | Pred::All)
+    }
+    fn bg(self) -> bool {
+        matches!(self, Pred::Bg | Pred::All)
+    }
+}
+
+/// Bilinear sample with edge clamping.
+#[inline]
+fn sample(p: &Plane, x: f32, y: f32) -> f32 {
+    let x = x.clamp(0.0, (p.width - 1) as f32);
+    let y = y.clamp(0.0, (p.height - 1) as f32);
+    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+    let (x1, y1) = ((x0 + 1).min(p.width - 1), (y0 + 1).min(p.height - 1));
+    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+    let a = p.at(x0, y0) as f32 * (1.0 - fx) + p.at(x1, y0) as f32 * fx;
+    let b = p.at(x0, y1) as f32 * (1.0 - fx) + p.at(x1, y1) as f32 * fx;
+    a * (1.0 - fy) + b * fy
+}
+
+/// Affine motion: (x, y) -> (a0 + a1 x + a2 y, b0 + b1 x + b2 y), luma pixels.
+#[derive(Clone, Copy)]
+struct Affine([f32; 6]);
+
+impl Affine {
+    fn identity() -> Self {
+        Affine([0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+    }
+    fn map(&self, x: f32, y: f32) -> (f32, f32) {
+        let a = &self.0;
+        (a[0] + a[1] * x + a[2] * y, a[3] + a[4] * x + a[5] * y)
+    }
+    /// Chroma plane mapping: same linear part, half the translation.
+    fn map_chroma(&self, x: f32, y: f32) -> (f32, f32) {
+        let a = &self.0;
+        (a[0] / 2.0 + a[1] * x + a[2] * y, a[3] / 2.0 + a[4] * x + a[5] * y)
+    }
+}
+
+/// Least-squares affine fit of (src -> dst) point pairs, two rounds with
+/// outlier rejection (> 2 px). Identity if under-determined.
+fn fit_affine(pts: &[((f32, f32), (f32, f32))]) -> Affine {
+    let solve3 = |m: [[f64; 4]; 3]| -> Option<[f64; 3]> {
+        let mut m = m;
+        for i in 0..3 {
+            let p = (i..3).max_by(|&a, &b| m[a][i].abs().total_cmp(&m[b][i].abs()))?;
+            m.swap(i, p);
+            if m[i][i].abs() < 1e-9 {
+                return None;
+            }
+            for r in 0..3 {
+                if r != i {
+                    let f = m[r][i] / m[i][i];
+                    for c in 0..4 {
+                        m[r][c] -= f * m[i][c];
+                    }
+                }
+            }
+        }
+        Some([m[0][3] / m[0][0], m[1][3] / m[1][1], m[2][3] / m[2][2]])
+    };
+    let mut use_pts: Vec<_> = pts.to_vec();
+    let mut model = Affine::identity();
+    for _ in 0..2 {
+        if use_pts.len() < 6 {
+            return model;
+        }
+        let mut ata = [[0f64; 3]; 3];
+        let (mut atx, mut aty) = ([0f64; 3], [0f64; 3]);
+        for &((x, y), (u, v)) in &use_pts {
+            let r = [1.0, x as f64, y as f64];
+            for i in 0..3 {
+                for j in 0..3 {
+                    ata[i][j] += r[i] * r[j];
+                }
+                atx[i] += r[i] * u as f64;
+                aty[i] += r[i] * v as f64;
+            }
+        }
+        let aug = |b: [f64; 3]| -> [[f64; 4]; 3] {
+            std::array::from_fn(|i| [ata[i][0], ata[i][1], ata[i][2], b[i]])
+        };
+        let (Some(px), Some(py)) = (solve3(aug(atx)), solve3(aug(aty))) else { return model };
+        model = Affine([px[0] as f32, px[1] as f32, px[2] as f32, py[0] as f32, py[1] as f32, py[2] as f32]);
+        use_pts.retain(|&((x, y), (u, v))| {
+            let (mu, mv) = model.map(x, y);
+            (mu - u).abs() <= 2.0 && (mv - v).abs() <= 2.0
+        });
+    }
+    model
+}
+
+fn dct8() -> [[f32; 8]; 8] {
+    std::array::from_fn(|k| {
+        let a = if k == 0 { (1.0f64 / 8.0).sqrt() } else { (2.0f64 / 8.0).sqrt() };
+        std::array::from_fn(|n| (a * ((2 * n + 1) as f64 * k as f64 * std::f64::consts::PI / 16.0).cos()) as f32)
+    })
+}
+
+fn fdct(c: &[[f32; 8]; 8], x: &[f32; 64]) -> [f32; 64] {
+    let mut t = [0.0f32; 64];
+    for k in 0..8 {
+        for j in 0..8 {
+            t[k * 8 + j] = (0..8).map(|i| c[k][i] * x[i * 8 + j]).sum();
+        }
+    }
+    std::array::from_fn(|i| (0..8).map(|j| t[(i / 8) * 8 + j] * c[i % 8][j]).sum())
+}
+
+fn idct(c: &[[f32; 8]; 8], y: &[f32; 64]) -> [f32; 64] {
+    let mut t = [0.0f32; 64];
+    for i in 0..8 {
+        for l in 0..8 {
+            t[i * 8 + l] = (0..8).map(|k| c[k][i] * y[k * 8 + l]).sum();
+        }
+    }
+    std::array::from_fn(|p| (0..8).map(|l| t[(p / 8) * 8 + l] * c[l][p % 8]).sum())
+}
+
+fn entropy_bits(counts: impl Iterator<Item = u64> + Clone) -> f64 {
+    let total: u64 = counts.clone().sum();
+    if total == 0 {
+        return 0.0;
+    }
+    counts.filter(|&c| c > 0).map(|c| -(c as f64) * (c as f64 / total as f64).log2()).sum()
+}
+
+/// Rough bits for a signed integer (Exp-Golomb-like), for mode decisions only.
+fn est_bits(v: i32) -> f32 {
+    2.0 * ((v.unsigned_abs() + 1) as f32).log2().floor() + 1.0
+}
+
+/// Gaussian reverse water-filling rate (bits) for total SSE `dist`.
+fn waterfill(comps: &[(f64, f64)], dist: f64) -> f64 {
+    let eval = |theta: f64| {
+        let (mut r, mut d) = (0.0, 0.0);
+        for &(n, var) in comps {
+            if theta < var {
+                r += n * 0.5 * (var / theta).log2();
+                d += n * theta;
+            } else {
+                d += n * var;
+            }
+        }
+        (r, d)
+    };
+    let (mut lo, mut hi) = (1e-9f64, 1e9f64);
+    for _ in 0..200 {
+        let mid = (lo * hi).sqrt();
+        if eval(mid).1 > dist { hi = mid } else { lo = mid }
+    }
+    eval(lo).0
+}
+
+/// Per-pixel median of a set of planes.
+fn median_plane(planes: &[&Plane]) -> Plane {
+    let mut out = planes[0].clone();
+    let mut v = Vec::with_capacity(planes.len());
+    for i in 0..out.data.len() {
+        v.clear();
+        v.extend(planes.iter().map(|p| p.data[i]));
+        v.sort_unstable();
+        out.data[i] = v[v.len() / 2];
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Mode {
+    Mv,
+    Global,
+    Bg,
+}
+
+struct Run {
+    hist: Vec<u32>,
+    escape_bits: f64,
+    n: Vec<u64>,
+    sumsq: Vec<f64>,
+    sse: [f64; 3],
+    pixels: [u64; 3],
+    class_counts: [u64; CLASSES],
+    /// Coded-block flags per (plane, class): [uncoded, coded].
+    cbf: [[[u64; 2]; CLASSES]; 3],
+    mode_counts: HashMap<Mode, u64>,
+    mvd_counts: HashMap<(i32, i32), u64>,
+    global_bits: f64,
+}
+
+fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
+    let sad = sad16x16_for(features().best());
+    let c = dct8();
+    let mut run = Run {
+        hist: vec![0; COMPS * WIDTH],
+        escape_bits: 0.0,
+        n: vec![0; COMPS],
+        sumsq: vec![0.0; COMPS],
+        sse: [0.0; 3],
+        pixels: [0; 3],
+        class_counts: [0; CLASSES],
+        cbf: [[[0; 2]; CLASSES]; 3],
+        mode_counts: HashMap::new(),
+        mvd_counts: HashMap::new(),
+        global_bits: 0.0,
+    };
+    let lambda = q;
+    let mut recon: Vec<Frame> = vec![frames[0].clone()];
+    for t in 1..frames.len() {
+        let cur = &frames[t];
+        let refr = &recon[t - 1];
+        let (w, h) = (cur.y.width, cur.y.height);
+        let (mbw, mbh) = (w / 16, h / 16);
+
+        // Integer motion search for every macroblock (also feeds the global fit).
+        let mut int_mv = vec![(0i32, 0i32); mbw * mbh];
+        let mut int_sad = vec![0u32; mbw * mbh];
+        for my in 0..mbh {
+            for mx in 0..mbw {
+                let (bx, by) = (mx * 16, my * 16);
+                let o = by * w + bx;
+                let zero = sad(&cur.y.data[o..], w, &refr.y.data[o..], w);
+                let mut best = (zero, 0i32, 0i32);
+                if pred != Pred::Zero {
+                    for dy in -16i32..=16 {
+                        for dx in -16i32..=16 {
+                            let (x, y) = (bx as i32 + dx, by as i32 + dy);
+                            if x < 0 || y < 0 || x + 16 > w as i32 || y + 16 > h as i32 {
+                                continue;
+                            }
+                            let s = sad(&cur.y.data[o..], w, &refr.y.data[y as usize * w + x as usize..], w);
+                            if s < best.0 || (s == best.0 && dx.abs() + dy.abs() < best.1.abs() + best.2.abs()) {
+                                best = (s, dx, dy);
+                            }
+                        }
+                    }
+                }
+                int_mv[my * mbw + mx] = (best.1 * 4, best.2 * 4);
+                int_sad[my * mbw + mx] = best.0;
+            }
+        }
+        let affine = if pred.global() {
+            run.global_bits += 6.0 * 16.0;
+            let pts: Vec<_> = (0..mbw * mbh)
+                .map(|i| {
+                    let (cx, cy) = (((i % mbw) * 16 + 8) as f32, ((i / mbw) * 16 + 8) as f32);
+                    let (mx, my) = int_mv[i];
+                    ((cx, cy), (cx + mx as f32 / 4.0, cy + my as f32 / 4.0))
+                })
+                .collect();
+            fit_affine(&pts)
+        } else {
+            Affine::identity()
+        };
+        let bg = if pred.bg() {
+            let lo = t.saturating_sub(BG_WINDOW);
+            let hist: Vec<&Frame> = recon[lo..t].iter().collect();
+            Some((
+                median_plane(&hist.iter().map(|f| &f.y).collect::<Vec<_>>()),
+                median_plane(&hist.iter().map(|f| &f.u).collect::<Vec<_>>()),
+                median_plane(&hist.iter().map(|f| &f.v).collect::<Vec<_>>()),
+            ))
+        } else {
+            None
+        };
+
+        let mut rec = cur.clone();
+        let mut mvs = vec![(0i32, 0i32); mbw * mbh];
+        for my in 0..mbh {
+            for mx in 0..mbw {
+                let (bx, by) = (mx * 16, my * 16);
+                let src_y: [f32; 256] = std::array::from_fn(|i| cur.y.at(bx + i % 16, by + i / 16) as f32);
+                let mv_pred_luma = |mv: (i32, i32)| -> [f32; 256] {
+                    std::array::from_fn(|i| {
+                        sample(&refr.y, (bx + i % 16) as f32 + mv.0 as f32 / 4.0, (by + i / 16) as f32 + mv.1 as f32 / 4.0)
+                    })
+                };
+                let sad_f = |p: &[f32; 256]| -> f32 { p.iter().zip(&src_y).map(|(a, b)| (a - b).abs()).sum() };
+
+                // Median motion-vector predictor (left, top, top-right).
+                let get = |x: isize, y: isize| -> (i32, i32) {
+                    if x < 0 || y < 0 || x >= mbw as isize { (0, 0) } else { mvs[y as usize * mbw + x as usize] }
+                };
+                let (a, b, cc) = (get(mx as isize - 1, my as isize), get(mx as isize, my as isize - 1), get(mx as isize + 1, my as isize - 1));
+                let med = |p: i32, q2: i32, r: i32| p.max(q2).min(p.min(q2).max(r));
+                let mvp = (med(a.0, b.0, cc.0), med(a.1, b.1, cc.1));
+
+                // Motion vector candidate (integer, optionally refined).
+                let mut mv = int_mv[my * mbw + mx];
+                let mv_cost = |mv: (i32, i32), p: &[f32; 256]| sad_f(p) + lambda * (est_bits(mv.0 - mvp.0) + est_bits(mv.1 - mvp.1));
+                let mut best_pred = mv_pred_luma(mv);
+                let mut best_cost = mv_cost(mv, &best_pred);
+                if pred.subpel() {
+                    for step in [2, 1] {
+                        let centre = mv;
+                        for dy in -1..=1 {
+                            for dx in -1..=1 {
+                                if dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                let cand = (centre.0 + dx * step, centre.1 + dy * step);
+                                let p = mv_pred_luma(cand);
+                                let cost = mv_cost(cand, &p);
+                                if cost < best_cost {
+                                    (best_cost, best_pred, mv) = (cost, p, cand);
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = int_sad[my * mbw + mx];
+                let mut mode = Mode::Mv;
+                if pred.global() {
+                    let p: [f32; 256] = std::array::from_fn(|i| {
+                        let (x, y) = affine.map((bx + i % 16) as f32, (by + i / 16) as f32);
+                        sample(&refr.y, x, y)
+                    });
+                    let cost = sad_f(&p) + lambda;
+                    if cost < best_cost {
+                        (best_cost, best_pred, mode) = (cost, p, Mode::Global);
+                    }
+                }
+                if let Some((bgy, _, _)) = &bg {
+                    let p: [f32; 256] = std::array::from_fn(|i| bgy.at(bx + i % 16, by + i / 16) as f32);
+                    let cost = sad_f(&p) + lambda;
+                    if cost < best_cost {
+                        (best_pred, mode) = (p, Mode::Bg);
+                    }
+                }
+                let _ = best_cost;
+                *run.mode_counts.entry(mode).or_default() += 1;
+                match mode {
+                    Mode::Mv => {
+                        *run.mvd_counts.entry((mv.0 - mvp.0, mv.1 - mvp.1)).or_default() += 1;
+                        mvs[my * mbw + mx] = mv;
+                    }
+                    Mode::Global => {
+                        let (x, y) = affine.map(bx as f32 + 8.0, by as f32 + 8.0);
+                        mvs[my * mbw + mx] = (((x - bx as f32 - 8.0) * 4.0).round() as i32, ((y - by as f32 - 8.0) * 4.0).round() as i32);
+                    }
+                    Mode::Bg => mvs[my * mbw + mx] = (0, 0),
+                }
+
+                // Chroma predictions for the chosen mode.
+                let (cx0, cy0) = (bx / 2, by / 2);
+                let chroma_pred = |plane: usize| -> [f32; 64] {
+                    let (rp, bgp) = match plane {
+                        1 => (&refr.u, bg.as_ref().map(|b| &b.1)),
+                        _ => (&refr.v, bg.as_ref().map(|b| &b.2)),
+                    };
+                    std::array::from_fn(|i| {
+                        let (x, y) = ((cx0 + i % 8) as f32, (cy0 + i / 8) as f32);
+                        match mode {
+                            Mode::Mv => sample(rp, x + mv.0 as f32 / 8.0, y + mv.1 as f32 / 8.0),
+                            Mode::Global => {
+                                let (u, v) = affine.map_chroma(x, y);
+                                sample(rp, u, v)
+                            }
+                            Mode::Bg => bgp.unwrap().at(cx0 + i % 8, cy0 + i / 8) as f32,
+                        }
+                    })
+                };
+
+                // Residual blocks: (plane, x0, y0, prediction, source).
+                let mut blocks: Vec<(usize, usize, usize, [f32; 64], [f32; 64])> = Vec::with_capacity(6);
+                for sub in 0..4 {
+                    let (ox, oy) = ((sub & 1) * 8, (sub >> 1) * 8);
+                    let p: [f32; 64] = std::array::from_fn(|i| best_pred[(oy + i / 8) * 16 + ox + i % 8]);
+                    let s: [f32; 64] = std::array::from_fn(|i| src_y[(oy + i / 8) * 16 + ox + i % 8]);
+                    blocks.push((0, bx + ox, by + oy, p, s));
+                }
+                for plane in 1..3 {
+                    let src = if plane == 1 { &cur.u } else { &cur.v };
+                    let s: [f32; 64] = std::array::from_fn(|i| src.at(cx0 + i % 8, cy0 + i / 8) as f32);
+                    blocks.push((plane, cx0, cy0, chroma_pred(plane), s));
+                }
+                let coefs: Vec<[f32; 64]> = blocks
+                    .iter()
+                    .map(|(_, _, _, p, s)| fdct(&c, &std::array::from_fn(|i| s[i] - p[i])))
+                    .collect();
+                let ms = coefs[..4].iter().flat_map(|b| b.iter()).map(|v| (v * v) as f64).sum::<f64>() / 256.0;
+                let class = if ms < 0.25 { 0 } else { ((ms.log2().floor() as i64) + 3).clamp(1, CLASSES as i64 - 1) as usize };
+                run.class_counts[class] += 1;
+                for ((plane, x0, y0, p, s), co) in blocks.iter().zip(&coefs) {
+                    // Deadzone quantizer (rounding offset 1/3, as in our intra codec).
+                    let levels: [i64; 64] = std::array::from_fn(|f| {
+                        let a = (co[f].abs() / q + DEADZONE) as i64;
+                        if co[f] < 0.0 { -a } else { a }
+                    });
+                    let coded = levels.iter().any(|&l| l != 0);
+                    run.cbf[*plane][class][coded as usize] += 1;
+                    let mut deq = [0f32; 64];
+                    for f in 0..64 {
+                        let comp = (plane * CLASSES + class) * 64 + f;
+                        run.n[comp] += 1;
+                        run.sumsq[comp] += (co[f] * co[f]) as f64;
+                        if !coded {
+                            continue; // all-zero block: only its flag is coded
+                        }
+                        let l = levels[f];
+                        if l.abs() > LMAX {
+                            run.escape_bits += 2.0 * (l.abs() as f64).log2() + 1.0;
+                        }
+                        run.hist[comp * WIDTH + (l.clamp(-LMAX, LMAX) + LMAX) as usize] += 1;
+                        deq[f] = l as f32 * q;
+                    }
+                    let r = idct(&c, &deq);
+                    let out: [u8; 64] = std::array::from_fn(|i| (p[i] + r[i]).round().clamp(0.0, 255.0) as u8);
+                    for i in 0..64 {
+                        run.sse[*plane] += (s[i] as f64 - out[i] as f64).powi(2);
+                    }
+                    run.pixels[*plane] += 64;
+                    let dstp = match plane {
+                        0 => &mut rec.y,
+                        1 => &mut rec.u,
+                        _ => &mut rec.v,
+                    };
+                    for r in 0..8 {
+                        let o = (y0 + r) * dstp.stride + x0;
+                        dstp.data[o..o + 8].copy_from_slice(&out[r * 8..r * 8 + 8]);
+                    }
+                }
+            }
+        }
+        recon.push(rec);
+    }
+    run
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let path = &args[0];
+    let preds: Vec<Pred> = args[1].split(',').map(Pred::parse).collect();
+    let qs: Vec<f32> = args[2].split(',').map(|s| s.parse().unwrap()).collect();
+    let mut rd = Y4mReader::new(BufReader::new(File::open(path).unwrap())).unwrap();
+    let mut frames: Vec<Frame> = Vec::new();
+    while let Some(b) = rd.next_frame().unwrap() {
+        frames.push(Frame::from_i420(rd.width, rd.height, &b));
+    }
+    let nf = (frames.len() - 1) as f64;
+    for &pred in &preds {
+        for &q in &qs {
+            let r = encode(&frames, pred, q);
+            let coef_bits: f64 =
+                (0..COMPS).map(|k| entropy_bits(r.hist[k * WIDTH..(k + 1) * WIDTH].iter().map(|&x| x as u64))).sum::<f64>()
+                    + r.escape_bits;
+            let mode_bits = if r.mode_counts.len() > 1 { entropy_bits(r.mode_counts.values().copied()) } else { 0.0 };
+            let cbf_bits: f64 = r.cbf.iter().flatten().map(|c| entropy_bits(c.iter().copied())).sum();
+            let coef_bits = coef_bits + cbf_bits;
+            let side = entropy_bits(r.mvd_counts.values().copied())
+                + mode_bits
+                + entropy_bits(r.class_counts.iter().copied())
+                + r.global_bits;
+            let mse: Vec<f64> = (0..3).map(|p| r.sse[p] / r.pixels[p] as f64).collect();
+            let mut gauss = 0.0;
+            for p in 0..3 {
+                let comps: Vec<(f64, f64)> = (0..CLASSES * 64)
+                    .map(|k| p * CLASSES * 64 + k)
+                    .filter(|&i| r.n[i] > 0)
+                    .map(|i| (r.n[i] as f64, r.sumsq[i] / r.n[i] as f64))
+                    .collect();
+                gauss += waterfill(&comps, r.sse[p]);
+            }
+            let modes: Vec<String> =
+                [(Mode::Mv, "mv"), (Mode::Global, "global"), (Mode::Bg, "bg")]
+                    .iter()
+                    .map(|(m, n)| format!("\"{n}\":{}", r.mode_counts.get(m).copied().unwrap_or(0)))
+                    .collect();
+            println!(
+                "{{\"pred\":\"{}\",\"q\":{q},\"mse\":[{:.4},{:.4},{:.4}],\"coef_bits\":{:.1},\"side_bits\":{:.1},\"gauss_bits\":{:.1},{}}}",
+                pred.name(),
+                mse[0],
+                mse[1],
+                mse[2],
+                coef_bits / nf,
+                side / nf,
+                gauss / nf,
+                modes.join(",")
+            );
+        }
+    }
+}

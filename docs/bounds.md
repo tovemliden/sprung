@@ -167,8 +167,8 @@ real codec can reach).
 
 ## Next rungs of the ladder
 
-* Closed loop: predict from reconstructed frames at the target distortion.
-* Sub-pel and global/affine motion predictors.
+* Closed loop: predict from reconstructed frames at the target distortion (done: [ladder.md](ladder.md)).
+* Sub-pel and global/affine motion predictors (done: [ladder.md](ladder.md)).
 * Mixture models with point mass at zero (valid lower bounds for sparse
   components).
 * Conditional (context) entropy instead of independent components.
