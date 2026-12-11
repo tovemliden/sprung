@@ -9,6 +9,9 @@ Pure standard library; needs ffmpeg/ffprobe with libx264.
 """
 import argparse, os, re, subprocess, sys, tempfile, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from rd import bd_rate as _bd
+
 QPS = [22, 27, 32, 37]
 X264_PRESETS = ["ultrafast", "veryfast", "medium"]
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -57,41 +60,9 @@ def sprung_points(clip, frames):
     return pts
 
 
-def solve(a, b):
-    n = len(b)
-    m = [row[:] + [b[i]] for i, row in enumerate(a)]
-    for i in range(n):
-        p = max(range(i, n), key=lambda r: abs(m[r][i]))
-        m[i], m[p] = m[p], m[i]
-        for r in range(n):
-            if r != i:
-                f = m[r][i] / m[i][i]
-                m[r] = [x - f * y for x, y in zip(m[r], m[i])]
-    return [m[i][n] / m[i][i] for i in range(n)]
-
-
-def polyfit3(x, y):
-    a = [[sum(xi ** (i + j) for xi in x) for j in range(4)] for i in range(4)]
-    b = [sum(yi * xi ** i for xi, yi in zip(x, y)) for i in range(4)]
-    return solve(a, b)
-
-
-def integral(c, lo, hi):
-    F = lambda t: sum(ci * t ** (i + 1) / (i + 1) for i, ci in enumerate(c))
-    return F(hi) - F(lo)
-
-
 def bd_rate(ref, test):
-    """Bjøntegaard delta rate (%): average bitrate change of `test` vs `ref` at equal PSNR."""
-    import math
-    rp, rr = [p for _, p, *_ in ref], [math.log10(r) for r, *_ in ref]
-    tp, tr = [p for _, p, *_ in test], [math.log10(r) for r, *_ in test]
-    lo, hi = max(min(rp), min(tp)), min(max(rp), max(tp))
-    if lo >= hi:
-        return float("nan")
-    cr, ct = polyfit3(rp, rr), polyfit3(tp, tr)
-    avg = (integral(ct, lo, hi) - integral(cr, lo, hi)) / (hi - lo)
-    return (10 ** avg - 1) * 100
+    """BD-rate (%) of `test` vs `ref` on (kbps, PSNR-Y, fps) points."""
+    return _bd([(r, p) for r, p, _ in ref], [(r, p) for r, p, _ in test])
 
 
 def main():

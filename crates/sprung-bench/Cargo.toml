@@ -7,3 +7,4 @@ publish.workspace = true
 
 [dependencies]
 sprung-kernels = { path = "../sprung-kernels" }
+sprung = { path = "../sprung" }
