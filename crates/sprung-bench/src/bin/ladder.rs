@@ -120,6 +120,8 @@ impl Affine {
 /// Least-squares affine fit of (src -> dst) point pairs, two rounds with
 /// outlier rejection (> 2 px). Identity if under-determined.
 type Match = ((f32, f32), (f32, f32));
+/// (plane, x, y, prediction, source) of one 8x8 block.
+type Block = (usize, usize, usize, [f32; 64], [f32; 64]);
 
 fn fit_affine(pts: &[Match]) -> Affine {
     let solve3 = |m: [[f64; 4]; 3]| -> Option<[f64; 3]> {
@@ -443,7 +445,7 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
                 };
 
                 // Residual blocks: (plane, x0, y0, prediction, source).
-                let mut blocks: Vec<(usize, usize, usize, [f32; 64], [f32; 64])> = Vec::with_capacity(6);
+                let mut blocks: Vec<Block> = Vec::with_capacity(6);
                 for sub in 0..4 {
                     let (ox, oy) = ((sub & 1) * 8, (sub >> 1) * 8);
                     let p: [f32; 64] = std::array::from_fn(|i| best_pred[(oy + i / 8) * 16 + ox + i % 8]);
