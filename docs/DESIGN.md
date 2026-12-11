@@ -1,0 +1,112 @@
+# sprung: design notes
+
+Status: **phase 0** (measure before committing to a format). Everything below
+the "Decisions" heading is a proposal backed by the measurements in
+[phase0-results.md](phase0-results.md), not a frozen spec.
+
+## Goals and constraints
+
+| | |
+|---|---|
+| Purpose | Turn a live series of raw frames into a low-bitrate stream, as cheaply as possible on CPU |
+| Workload | **Many small streams** per server (360p–720p); cost per stream is the metric |
+| Decoder | **Ours.** Runs on mixed/unknown platforms (x86, ARM, possibly WASM), so it must stay simple and portable |
+| Encoder | Written from scratch in Rust, no C codec dependencies |
+| Trade-off | **Balanced:** roughly x264 `veryfast` compression at a fraction of its CPU cost |
+| Latency | Live: no frame reordering (no B-frames), one frame in, one packet out |
+| Input | YUV 4:2:0 (I420/NV12) and RGB/BGRA (converted internally) |
+| Hardware | AVX-512 and AMX are fast paths; scalar (and later AVX2/NEON) fallbacks are required |
+
+## Decisions (proposed)
+
+### 1. A custom bitstream, not H.264/HEVC/AV1
+
+Because we control the decoder, we are not bound to a standard. That buys:
+
+* **Encoder-friendly tools.** We pick tools whose *encoder* search vectorizes
+  well (e.g. 64-pixel-wide strips for motion search, see SAD results) and skip
+  tools that cost the encoder a lot for small gains.
+* **A simple decoder.** A handful of block sizes, one transform family, one
+  entropy coder: easy to port to NEON/WASM and to verify.
+* **No patent-pool codec** to license (H.264/HEVC). The building blocks we use
+  are decades-old and well understood.
+
+Cost: no off-the-shelf players, and we must build our own conformance tests.
+If interoperability is ever needed, a transcoding gateway or a later H.264
+bitstream writer can be added; the analysis code (motion search, mode
+decision) would carry over.
+
+### 2. Classic hybrid block codec
+
+Block motion compensation + integer DCT + quantization + adaptive entropy
+coding. This is the toolbox all mainstream codecs share, and it decodes
+cheaply. A neural (learned) codec was considered and rejected for now: it
+would make the **decoder** heavy, which conflicts with mixed/unknown receivers.
+
+Starting toolset (to be validated in phase 1):
+
+* I- and P-frames only; long-term reference for static scenes later.
+* 16x16 macroblocks with 8x8 sub-partitions; skip blocks (critical for
+  screen-like and static content).
+* Quarter-pel luma motion, bilinear or short separable filter (cheap to decode).
+* Integer 8x8 (and 4x4) DCT approximation with an **exact** integer inverse;
+  the decoder and the encoder's reconstruction must match bit-for-bit.
+* Simple in-loop deblocking filter (strength TBD by measurement).
+* Entropy coding: candidates are an adaptive multi-symbol range coder (as in
+  AV1/Daala) and interleaved rANS (SIMD/WASM-friendly decoding). Pick by
+  measuring bits *and* encoder/decoder speed in phase 1.
+
+### 3. Where AVX-512 and AMX go
+
+* **AVX-512 everywhere data-parallel:** motion search (SAD/SATD), sub-pel
+  interpolation, residual/transform/quantization, deblocking, RGB→YUV.
+* **AMX only on the encoder side, only where bit-exactness is not required.**
+  The forward transform qualifies (only its quantized output is coded; the
+  encoder reconstructs with the exact integer inverse). So does mode-decision
+  analysis (e.g. batched cost estimation, possibly a small learned model for
+  mode or rate prediction), which never touches the bitstream.
+* **Batch across streams.** One 360p frame is only 5,400 8x8 blocks; AMX tiles
+  want large batches. A process serving many streams can pool blocks from
+  several streams into one AMX call.
+
+What phase 0 showed (details in [phase0-results.md](phase0-results.md)):
+
+* Transforms are cheap: < 0.5% of one core per 360p30 stream with AVX2/AVX-512.
+  AMX-BF16 is ~1.6x faster than AVX-512 when compute-bound, but this stage is
+  not where the time goes. **AMX is not a reason to choose one codec format
+  over another.**
+* Motion search dominates. A brute-force ±8 search costs 3.1% of a core per
+  stream even with AVX-512, already a third of x264 `veryfast`'s entire budget
+  (~9% of a core). We need predictive search (few candidates) on the
+  AVX-512-friendly 4-macroblock layout.
+* AVX-512 helps only when data is laid out for it: per-block SAD was *slower*
+  with AVX-512 than AVX2; a 64-pixel-wide strip was 2.2x faster than that.
+
+## Targets
+
+Reference: single-thread x264 at 640x360 (see results). `veryfast` ≈ 330 fps
+≈ 9% of a core per 360p30 stream.
+
+* **Milestone A** (first end-to-end codec): within 1.5x of x264 `veryfast`
+  bitrate at equal PSNR-Y, at ≥ 1,000 fps (≤ 3% of a core) per 360p stream.
+* **Milestone B:** reach `veryfast` bitrate parity at the same speed.
+
+## Roadmap
+
+0. ✅ Kernel benchmarks and baselines (this commit).
+1. **Codec skeleton:** frame/plane types, I-frames (transform + quant + entropy
+   coder), the decoder, and a PSNR/bitrate harness against the Xiph clips.
+   Compare entropy coder candidates.
+2. P-frames: predictive motion search on 4-MB strips, skip blocks, sub-pel.
+3. Rate control for live streams (CBR/VBV-like, per-frame budget).
+4. AVX-512 / AMX fast paths for the hot spots found by profiling; cross-stream
+   batching.
+5. Input conversion (RGB/BGRA → YUV 4:2:0), packetization/transport API,
+   fallback ISA coverage (NEON, WASM decoder).
+
+## Open questions
+
+* Who receives the stream, and over what transport (WebSocket, QUIC, RTP)?
+  This affects packetization and error resilience (intra refresh vs. keyframes).
+* Is 8-bit 4:2:0 enough, or are 10-bit or 4:4:4 (screen text) needed?
+* License (not chosen yet; until then the code is all rights reserved).

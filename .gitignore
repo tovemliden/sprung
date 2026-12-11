@@ -1,0 +1,7 @@
+/target
+/media
+*.y4m
+*.yuv
+*.h264
+*.hevc
+.env

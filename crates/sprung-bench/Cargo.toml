@@ -1,0 +1,9 @@
+[package]
+name = "sprung-bench"
+description = "Kernel micro-benchmarks for sprung"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sprung-kernels = { path = "../sprung-kernels" }

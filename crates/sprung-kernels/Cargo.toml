@@ -1,0 +1,8 @@
+[package]
+name = "sprung-kernels"
+description = "SIMD/AMX kernels for the sprung video encoder"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
