@@ -1,6 +1,6 @@
 # sprung: design notes
 
-Status: **phase 1a** done (intra-only codec v0 works end to end). Everything below
+Status: **phase 1a** done (intra-only codec v0 works end to end); strategy study, rate bounds and first Lean proofs done. Everything below
 the "Decisions" heading is a proposal backed by the measurements in
 [phase0-results.md](phase0-results.md), not a frozen spec.
 
@@ -111,6 +111,13 @@ Reference: single-thread x264 at 640x360 (see results). `veryfast` ≈ 330 fps
 Open engineering choices (entropy coder, transport, block sizes, filters) are
 settled by measurement against the targets above, not by preference. Each
 gets candidates, a benchmark in this repo, and a short write-up of the result.
+
+Where theory applies, we compute model-based rate bounds for our content and
+measure the distance of real encoders from them ([bounds.md](bounds.md)); the
+mathematical steps are machine-checked in Lean ([proofs/](../proofs/README.md)).
+The parts of the toolset above that came from H.264/HEVC convention (8x8
+blocks, intra modes, macroblocks) are provisional until measured; the
+[strategy study](strategy-study.md) and the bounds are that measurement.
 
 ## Open questions
 

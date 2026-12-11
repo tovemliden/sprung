@@ -9,6 +9,9 @@ decoder) works end to end; inter prediction is next.
 * [docs/DESIGN.md](docs/DESIGN.md): goals, proposed format, roadmap
 * [docs/phase0-results.md](docs/phase0-results.md): kernel benchmarks and x264/x265 baselines
 * [docs/phase1-intra.md](docs/phase1-intra.md): intra codec vs x264 all-intra (BD-rate)
+* [docs/strategy-study.md](docs/strategy-study.md): redundancy census, transform choice, receiver-side strategies per content type
+* [docs/bounds.md](docs/bounds.md): model-based rate bounds vs x264
+* [proofs/](proofs/README.md): Lean proofs (water-filling, entropy bound, transform arithmetic)
 
 ## Layout
 
@@ -18,6 +21,9 @@ crates/sprung-kernels   SAD and forward DCT kernels: scalar, AVX2, AVX-512, AMX 
 crates/sprung-bench     kernel micro-benchmarks
 scripts/baseline.sh     single-thread x264/x265 reference numbers on test clips
 scripts/compare_intra.py  BD-rate of sprung vs x264 all-intra
+scripts/strategy_study.py receiver-side resolution / frame-rate strategies (x264 proxy)
+scripts/bounds_study.py   x264 vs model rate bounds
+proofs/                 Lean 4 proofs
 ```
 
 ## Running
