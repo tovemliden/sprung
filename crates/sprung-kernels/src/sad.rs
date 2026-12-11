@@ -46,7 +46,10 @@ mod x86 {
                 );
                 acc = _mm256_add_epi64(acc, _mm256_sad_epu8(va, vb));
             }
-            let s = _mm_add_epi64(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+            let s = _mm_add_epi64(
+                _mm256_castsi256_si128(acc),
+                _mm256_extracti128_si256(acc, 1),
+            );
             (_mm_cvtsi128_si64(s) + _mm_extract_epi64(s, 1)) as u32
         }
     }

@@ -1,6 +1,6 @@
 # sprung: design notes
 
-Status: **phase 0** (measure before committing to a format). Everything below
+Status: **phase 1a** done (intra-only codec v0 works end to end). Everything below
 the "Decisions" heading is a proposal backed by the measurements in
 [phase0-results.md](phase0-results.md), not a frozen spec.
 
@@ -13,6 +13,7 @@ the "Decisions" heading is a proposal backed by the measurements in
 | Decoder | **Ours.** Runs on mixed/unknown platforms (x86, ARM, possibly WASM), so it must stay simple and portable |
 | Encoder | Written from scratch in Rust, no C codec dependencies |
 | Trade-off | **Balanced:** roughly x264 `veryfast` compression at a fraction of its CPU cost |
+| Quality | Typical H.264 streaming quality (x264 CRF ~23 range); 8-bit 4:2:0 only |
 | Latency | Live: no frame reordering (no B-frames), one frame in, one packet out |
 | Input | YUV 4:2:0 (I420/NV12) and RGB/BGRA (converted internally) |
 | Hardware | AVX-512 and AMX are fast paths; scalar (and later AVX2/NEON) fallbacks are required |
@@ -93,10 +94,11 @@ Reference: single-thread x264 at 640x360 (see results). `veryfast` ≈ 330 fps
 
 ## Roadmap
 
-0. ✅ Kernel benchmarks and baselines (this commit).
-1. **Codec skeleton:** frame/plane types, I-frames (transform + quant + entropy
-   coder), the decoder, and a PSNR/bitrate harness against the Xiph clips.
-   Compare entropy coder candidates.
+0. ✅ Kernel benchmarks and baselines ([results](phase0-results.md)).
+1. ✅ **Codec skeleton (1a):** I-frames with transform + quant + adaptive
+   binary range coder, bit-exact decoder, `sprung eval` and an x264 BD-rate
+   harness ([results](phase1-intra.md)). Still open: compare a multi-symbol
+   range coder / rANS against the binary coder on bits and speed.
 2. P-frames: predictive motion search on 4-MB strips, skip blocks, sub-pel.
 3. Rate control for live streams (CBR/VBV-like, per-frame budget).
 4. AVX-512 / AMX fast paths for the hot spots found by profiling; cross-stream
@@ -104,9 +106,16 @@ Reference: single-thread x264 at 640x360 (see results). `veryfast` ≈ 330 fps
 5. Input conversion (RGB/BGRA → YUV 4:2:0), packetization/transport API,
    fallback ISA coverage (NEON, WASM decoder).
 
+## How decisions are made
+
+Open engineering choices (entropy coder, transport, block sizes, filters) are
+settled by measurement against the targets above, not by preference. Each
+gets candidates, a benchmark in this repo, and a short write-up of the result.
+
 ## Open questions
 
-* Who receives the stream, and over what transport (WebSocket, QUIC, RTP)?
-  This affects packetization and error resilience (intra refresh vs. keyframes).
-* Is 8-bit 4:2:0 enough, or are 10-bit or 4:4:4 (screen text) needed?
+* **Transport** (TCP/WebSocket, QUIC, plain UDP with our own framing): to be
+  decided by a benchmark of latency, overhead and loss behaviour on our own
+  streams (roadmap step 5). Error resilience (intra refresh vs. keyframes)
+  depends on the outcome.
 * License (not chosen yet; until then the code is all rights reserved).

@@ -3,9 +3,9 @@
 //! Single-threaded. Reports per-call cost and what it means for one
 //! 640x360 @ 30 fps stream, the "many small streams" target.
 
+use sprung_kernels::cpu::Isa;
 use sprung_kernels::cpu::features;
 use sprung_kernels::dct::{Block, Coeffs, FdctImpl, fdct8x8_reference};
-use sprung_kernels::cpu::Isa;
 use sprung_kernels::sad::{sad16x16_for, sad16x16_x4_for};
 use std::hint::black_box;
 use std::time::Instant;
@@ -65,10 +65,16 @@ fn bench_sad(rng: &mut Rng) {
     let mbs_per_frame = W.div_ceil(16) * H.div_ceil(16);
 
     println!("\n## SAD 16x16 (full search +-{range}: {cands} candidates per macroblock)");
-    println!("| isa | ns/SAD | Gpix/s | full-search ms per 360p frame | % of one core per 360p30 stream |");
+    println!(
+        "| isa | ns/SAD | Gpix/s | full-search ms per 360p frame | % of one core per 360p30 stream |"
+    );
     println!("|---|---:|---:|---:|---:|");
     // AMX has no SAD instruction, so it is not listed.
-    let isas: Vec<Isa> = features().available().into_iter().filter(|&i| i != Isa::Amx).collect();
+    let isas: Vec<Isa> = features()
+        .available()
+        .into_iter()
+        .filter(|&i| i != Isa::Amx)
+        .collect();
     for &isa in &isas {
         let f = sad16x16_for(isa);
         let name = format!("{} (1 MB/call)", isa.name());
@@ -135,7 +141,9 @@ fn bench_fdct(rng: &mut Rng, batch: usize, label: &str) {
     let mut dst: Vec<Coeffs> = vec![[0.0; 64]; src.len()];
 
     println!("\n## Forward 8x8 DCT, batch of {batch} blocks ({label})");
-    println!("| impl | ns/block | Mblocks/s | max abs err | ms per 360p frame | % of one core per 360p30 stream |");
+    println!(
+        "| impl | ns/block | Mblocks/s | max abs err | ms per 360p frame | % of one core per 360p30 stream |"
+    );
     println!("|---|---:|---:|---:|---:|---:|");
     for imp in FdctImpl::ALL {
         if !imp.supported() {
@@ -168,5 +176,9 @@ fn main() {
     let mut rng = Rng(0x5eed);
     bench_sad(&mut rng);
     bench_fdct(&mut rng, 256, "L1/L2-resident: compute-bound");
-    bench_fdct(&mut rng, W * H * 3 / 2 / 64, "one whole 360p 4:2:0 frame: memory-bound");
+    bench_fdct(
+        &mut rng,
+        W * H * 3 / 2 / 64,
+        "one whole 360p 4:2:0 frame: memory-bound",
+    );
 }

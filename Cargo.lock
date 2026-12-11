@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "sprung"
+version = "0.0.0"
+dependencies = [
+ "sprung-kernels",
+]
+
+[[package]]
 name = "sprung-bench"
 version = "0.0.0"
 dependencies = [

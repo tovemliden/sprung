@@ -1,4 +1,7 @@
-//! Forward 8x8 DCT-II (orthonormal) of residual blocks, batched.
+//! Forward 8x8 DCT of residual blocks, batched.
+//!
+//! The basis is sprung's integer transform matrix [`M8`], normalised to be
+//! (nearly) orthonormal; see [`basis`].
 //!
 //! The forward transform only runs in the encoder and does not have to be
 //! bit-exact (the decoder only sees quantized coefficients, and the encoder
@@ -34,8 +37,13 @@ pub enum FdctImpl {
 }
 
 impl FdctImpl {
-    pub const ALL: [FdctImpl; 5] =
-        [Self::Scalar, Self::Avx2, Self::Avx512, Self::Amx, Self::AmxPrecise];
+    pub const ALL: [FdctImpl; 5] = [
+        Self::Scalar,
+        Self::Avx2,
+        Self::Avx512,
+        Self::Amx,
+        Self::AmxPrecise,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -79,19 +87,27 @@ impl FdctImpl {
     }
 }
 
-/// Orthonormal DCT-II basis, `C[k][n]`.
-fn basis() -> &'static [[f32; 8]; 8] {
+/// sprung's 8x8 integer transform matrix (the HEVC core transform),
+/// `M[k][n] ≈ 64·√8 · DCT-II[k][n]`. The decoder's inverse is defined on it,
+/// so the encoder's forward transform must use the same basis.
+pub const M8: [[i32; 8]; 8] = [
+    [64, 64, 64, 64, 64, 64, 64, 64],
+    [89, 75, 50, 18, -18, -50, -75, -89],
+    [83, 36, -36, -83, -83, -36, 36, 83],
+    [75, -18, -89, -50, 50, 89, 18, -75],
+    [64, -64, -64, 64, 64, -64, -64, 64],
+    [50, -89, 18, 75, -75, -18, 89, -50],
+    [36, -83, 83, -36, -36, 83, -83, 36],
+    [18, -50, 75, -89, 89, -75, 50, -18],
+];
+
+/// Forward basis `C = M8 / (64·√8)`: within ~1% of the orthonormal DCT-II and
+/// nearly orthonormal itself.
+pub fn basis() -> &'static [[f32; 8]; 8] {
     static C: OnceLock<[[f32; 8]; 8]> = OnceLock::new();
     C.get_or_init(|| {
-        let mut c = [[0f32; 8]; 8];
-        for (k, row) in c.iter_mut().enumerate() {
-            let a = if k == 0 { (1.0f64 / 8.0).sqrt() } else { (2.0f64 / 8.0).sqrt() };
-            for (n, v) in row.iter_mut().enumerate() {
-                *v = (a * ((2 * n + 1) as f64 * k as f64 * std::f64::consts::PI / 16.0).cos())
-                    as f32;
-            }
-        }
-        c
+        let s = 1.0 / (64.0 * 8f64.sqrt());
+        std::array::from_fn(|k| std::array::from_fn(|n| (M8[k][n] as f64 * s) as f32))
     })
 }
 
@@ -276,7 +292,13 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq")]
-    unsafe fn pair_avx512(c: &[[f32; 8]; 8], a: &Block, b: &Block, ya: &mut Coeffs, yb: &mut Coeffs) {
+    unsafe fn pair_avx512(
+        c: &[[f32; 8]; 8],
+        a: &Block,
+        b: &Block,
+        ya: &mut Coeffs,
+        yb: &mut Coeffs,
+    ) {
         unsafe {
             let mut r = [_mm512_setzero_ps(); 8];
             for n in 0..8 {
@@ -289,7 +311,10 @@ mod x86 {
             let o = transpose8x2(&v);
             for k in 0..8 {
                 _mm256_storeu_ps(ya.as_mut_ptr().add(k * 8), _mm512_castps512_ps256(o[k]));
-                _mm256_storeu_ps(yb.as_mut_ptr().add(k * 8), _mm512_extractf32x8_ps::<1>(o[k]));
+                _mm256_storeu_ps(
+                    yb.as_mut_ptr().add(k * 8),
+                    _mm512_extractf32x8_ps::<1>(o[k]),
+                );
             }
         }
     }
