@@ -43,6 +43,23 @@
 //!   by a quarter-pel search against the current block (free): a bound for
 //!   perfectly aligned 3-frame linear prediction
 //!
+//! Finer and non-block motion (each compared with `qpel`):
+//! * `blk8`, `blk4`: `qpel`, or the macroblock split into 8x8 / 4x4 blocks,
+//!   each with its own quarter-pel vector (coded against the macroblock's)
+//! * `dense:R`: no blocks at all: a per-pixel motion field, bilinearly
+//!   interpolated from nodes every 4 pixels, fitted to the current frame with
+//!   a smoothness penalty R * q per pixel of deviation from the neighbours'
+//!   mean, and free of charge (a ceiling for smooth, non-block motion)
+//! * `wav:S:R[:G[:T]]`: the same field coded with a 3-level 5/3 wavelet per
+//!   component, all coefficients quantized with step S pixels, entropy of
+//!   the levels counted per subband (the decoder inverts it and warps).
+//!   G: node spacing in pixels (4, 8 or 16; default 4). T = 1: code the
+//!   field's change from the previous frame's decoded field.
+//!   `dense:R[:G]` takes the same spacing.
+//! * `mesh:G[:R]`: the `dense:R:G` field (its nodes are on the quarter-pel
+//!   grid) coded losslessly like block vectors: each node against the median of
+//!   its left, top and top-right nodes, at empirical entropy.
+//!
 //! Also reported: `gauss`, the Gaussian reverse water-filling rate of the
 //! run's own residual components at its achieved distortion.
 //!
@@ -81,10 +98,20 @@ enum Pred {
     Lsq,
     Oracle,
     OracleMs,
+    Blk8,
+    Blk4,
+    /// Motion field: smoothness weight in 1/100, node spacing.
+    Dense(u32, usize),
+    /// Wavelet-coded motion field: step in 1/100 pixel, smoothness in 1/100,
+    /// node spacing, temporal prediction.
+    Wav(u32, u32, usize, bool),
+    /// Node-coded motion field (mesh): node spacing, smoothness in 1/100.
+    Mesh(usize, u32),
 }
 
 impl Pred {
     fn parse(s: &str) -> Pred {
+        let hund = |x: &str| (x.parse::<f32>().unwrap() * 100.0).round() as u32;
         match s {
             "zero" => Pred::Zero,
             "int" => Pred::Int,
@@ -100,10 +127,32 @@ impl Pred {
             "lsq" => Pred::Lsq,
             "oracle" => Pred::Oracle,
             "oracle_ms" => Pred::OracleMs,
+            "blk8" => Pred::Blk8,
+            "blk4" => Pred::Blk4,
+            _ if s.starts_with("dense:") => {
+                let v: Vec<&str> = s[6..].split(':').collect();
+                Pred::Dense(hund(v[0]), v.get(1).map_or(4, |g| g.parse().unwrap()))
+            }
+            _ if s.starts_with("mesh:") => {
+                let v: Vec<&str> = s[5..].split(':').collect();
+                Pred::Mesh(v[0].parse().unwrap(), v.get(1).map_or(0, |r| hund(r)))
+            }
+            _ if s.starts_with("wav:") => {
+                let v: Vec<&str> = s[4..].split(':').collect();
+                Pred::Wav(hund(v[0]), hund(v[1]), v.get(2).map_or(4, |g| g.parse().unwrap()), v.get(3) == Some(&"1"))
+            }
             _ => panic!("unknown predictor {s}"),
         }
     }
-    fn name(self) -> &'static str {
+    fn name(self) -> String {
+        match self {
+            Pred::Wav(st, r, g, t) => {
+                return format!("wav:{}:{}:{g}:{}", st as f32 / 100.0, r as f32 / 100.0, t as u8);
+            }
+            Pred::Dense(r, g) => return format!("dense:{}:{g}", r as f32 / 100.0),
+            Pred::Mesh(g, r) => return format!("mesh:{g}:{}", r as f32 / 100.0),
+            _ => {}
+        }
         match self {
             Pred::Zero => "zero",
             Pred::Int => "int",
@@ -119,7 +168,21 @@ impl Pred {
             Pred::Lsq => "lsq",
             Pred::Oracle => "oracle",
             Pred::OracleMs => "oracle_ms",
+            Pred::Blk8 => "blk8",
+            Pred::Blk4 => "blk4",
+            Pred::Dense(..) | Pred::Wav(..) | Pred::Mesh(..) => unreachable!(),
         }
+        .to_string()
+    }
+    fn split(self) -> Option<usize> {
+        match self {
+            Pred::Blk8 => Some(8),
+            Pred::Blk4 => Some(4),
+            _ => None,
+        }
+    }
+    fn field(self) -> bool {
+        matches!(self, Pred::Dense(..) | Pred::Wav(..) | Pred::Mesh(..))
     }
     fn subpel(self) -> bool {
         !matches!(self, Pred::Zero | Pred::Int)
@@ -380,13 +443,226 @@ enum Mode {
     Dct3d,
     Back,
     Lsq,
+    Split,
+    Warp,
 }
 
 impl Mode {
     fn uses_mv(self) -> bool {
-        !matches!(self, Mode::Global | Mode::Bg)
+        !matches!(self, Mode::Global | Mode::Bg | Mode::Warp)
     }
 }
+
+/// Motion field sampled at nodes every `g` luma pixels (frame corners
+/// included), in luma pixels; bilinear in between.
+#[derive(Clone)]
+struct Field {
+    g: usize,
+    gw: usize,
+    gh: usize,
+    u: Vec<f32>,
+    v: Vec<f32>,
+}
+
+impl Field {
+    #[inline]
+    fn at(&self, x: f32, y: f32) -> (f32, f32) {
+        let gx = (x / self.g as f32).clamp(0.0, (self.gw - 1) as f32);
+        let gy = (y / self.g as f32).clamp(0.0, (self.gh - 1) as f32);
+        let (x0, y0) = (gx.floor() as usize, gy.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(self.gw - 1), (y0 + 1).min(self.gh - 1));
+        let (fx, fy) = (gx - x0 as f32, gy - y0 as f32);
+        let bl = |c: &Vec<f32>| {
+            let a = c[y0 * self.gw + x0] * (1.0 - fx) + c[y0 * self.gw + x1] * fx;
+            let b = c[y1 * self.gw + x0] * (1.0 - fx) + c[y1 * self.gw + x1] * fx;
+            a * (1.0 - fy) + b * fy
+        };
+        (bl(&self.u), bl(&self.v))
+    }
+}
+
+/// Fit a motion field to `cur` from `refp`: nodes start at their macroblock's
+/// integer vector, then coordinate descent on the warped SAD of each node's
+/// support (steps 1, 1/2, 1/4 pixel), plus `smooth` per pixel of deviation
+/// from the mean of the 4-neighbour nodes.
+#[allow(clippy::too_many_arguments)]
+fn estimate_field(
+    cur: &Plane,
+    refp: &Plane,
+    int_mv: &[(i32, i32)],
+    mbw: usize,
+    mbh: usize,
+    smooth: f32,
+    grid: usize,
+    init: Option<&Field>,
+) -> Field {
+    let (w, h) = (cur.width, cur.height);
+    #[allow(non_snake_case)]
+    let GRID = grid;
+    let (gw, gh) = (w.div_ceil(GRID) + 1, h.div_ceil(GRID) + 1);
+    let mut f = Field { g: GRID, gw, gh, u: vec![0.0; gw * gh], v: vec![0.0; gw * gh] };
+    for j in 0..gh {
+        for i in 0..gw {
+            let m = int_mv[((j * GRID / 16).min(mbh - 1)) * mbw + (i * GRID / 16).min(mbw - 1)];
+            f.u[j * gw + i] = m.0 as f32 / 4.0;
+            f.v[j * gw + i] = m.1 as f32 / 4.0;
+        }
+    }
+    // Start from the previous field where that fits better.
+    if let Some(p) = init {
+        let g = GRID as isize;
+        for j in 0..gh {
+            for i in 0..gw {
+                let k = j * gw + i;
+                let (cx, cy) = ((i * GRID) as isize, (j * GRID) as isize);
+                let sad = |u: f32, v: f32| -> f32 {
+                    let mut s = 0.0;
+                    for y in (cy - g + 1).max(0)..(cy + g).min(h as isize) {
+                        for x in (cx - g + 1).max(0)..(cx + g).min(w as isize) {
+                            s += (cur.at(x as usize, y as usize) as f32 - sample(refp, x as f32 + u, y as f32 + v)).abs();
+                        }
+                    }
+                    s
+                };
+                if sad(p.u[k], p.v[k]) < sad(f.u[k], f.v[k]) {
+                    f.u[k] = p.u[k];
+                    f.v[k] = p.v[k];
+                }
+            }
+        }
+    }
+    let g = GRID as isize;
+    let cost = |f: &Field, i: usize, j: usize| -> f32 {
+        let (cx, cy) = ((i * GRID) as isize, (j * GRID) as isize);
+        let mut s = 0.0;
+        for y in (cy - g + 1).max(0)..(cy + g).min(h as isize) {
+            for x in (cx - g + 1).max(0)..(cx + g).min(w as isize) {
+                let (du, dv) = f.at(x as f32, y as f32);
+                s += (cur.at(x as usize, y as usize) as f32 - sample(refp, x as f32 + du, y as f32 + dv)).abs();
+            }
+        }
+        s
+    };
+    for step in [1.0f32, 0.5, 0.25] {
+        for j in 0..gh {
+            for i in 0..gw {
+                let k = j * gw + i;
+                let (u0, v0) = (f.u[k], f.v[k]);
+                let nb: Vec<usize> = [(i > 0, k.wrapping_sub(1)), (i + 1 < gw, k + 1), (j > 0, k.wrapping_sub(gw)), (j + 1 < gh, k + gw)]
+                    .iter()
+                    .filter(|e| e.0)
+                    .map(|e| e.1)
+                    .collect();
+                let mu = nb.iter().map(|&n| f.u[n]).sum::<f32>() / nb.len() as f32;
+                let mv_ = nb.iter().map(|&n| f.v[n]).sum::<f32>() / nb.len() as f32;
+                let cost = |f: &Field| cost(f, i, j) + smooth * ((f.u[k] - mu).abs() + (f.v[k] - mv_).abs());
+                let mut best = (cost(&f), u0, v0);
+                for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                    f.u[k] = u0 + dx * step;
+                    f.v[k] = v0 + dy * step;
+                    let c = cost(&f);
+                    if c < best.0 {
+                        best = (c, f.u[k], f.v[k]);
+                    }
+                }
+                f.u[k] = best.1;
+                f.v[k] = best.2;
+            }
+        }
+    }
+    f
+}
+
+/// One level of the 5/3 lifting wavelet on `x` (any length >= 2), symmetric
+/// extension; output low band first.
+fn lift53(x: &mut [f32], inverse: bool) {
+    let n = x.len();
+    if n < 2 {
+        return;
+    }
+    let at = |x: &[f32], i: isize| x[if i < 0 { (-i) as usize } else if i as usize >= n { 2 * (n - 1) - i as usize } else { i as usize }];
+    if !inverse {
+        for i in (1..n).step_by(2) {
+            x[i] -= 0.5 * (at(x, i as isize - 1) + at(x, i as isize + 1));
+        }
+        for i in (0..n).step_by(2) {
+            x[i] += 0.25 * (at(x, i as isize - 1) + at(x, i as isize + 1));
+        }
+        let t: Vec<f32> = (0..n).step_by(2).chain((1..n).step_by(2)).map(|i| x[i]).collect();
+        x.copy_from_slice(&t);
+    } else {
+        let nl = n.div_ceil(2);
+        let mut t = vec![0.0; n];
+        for i in 0..n {
+            t[i] = if i % 2 == 0 { x[i / 2] } else { x[nl + i / 2] };
+        }
+        x.copy_from_slice(&t);
+        for i in (0..n).step_by(2) {
+            x[i] -= 0.25 * (at(x, i as isize - 1) + at(x, i as isize + 1));
+        }
+        for i in (1..n).step_by(2) {
+            x[i] += 0.5 * (at(x, i as isize - 1) + at(x, i as isize + 1));
+        }
+    }
+}
+
+/// Multi-level separable 2D 5/3 wavelet of a `w` x `h` array, in place.
+fn dwt2(d: &mut [f32], w: usize, h: usize, levels: usize, inverse: bool) {
+    let mut sizes = vec![(w, h)];
+    for _ in 1..levels {
+        let (a, b) = *sizes.last().unwrap();
+        sizes.push((a.div_ceil(2), b.div_ceil(2)));
+    }
+    let one = |d: &mut [f32], (lw, lh): (usize, usize), inverse: bool| {
+        let rows = |d: &mut [f32]| {
+            for y in 0..lh {
+                let mut r: Vec<f32> = d[y * w..y * w + lw].to_vec();
+                lift53(&mut r, inverse);
+                d[y * w..y * w + lw].copy_from_slice(&r);
+            }
+        };
+        let cols = |d: &mut [f32]| {
+            for x in 0..lw {
+                let mut c: Vec<f32> = (0..lh).map(|y| d[y * w + x]).collect();
+                lift53(&mut c, inverse);
+                for y in 0..lh {
+                    d[y * w + x] = c[y];
+                }
+            }
+        };
+        if inverse {
+            cols(d);
+            rows(d);
+        } else {
+            rows(d);
+            cols(d);
+        }
+    };
+    if inverse {
+        for &s in sizes.iter().rev() {
+            one(d, s, true);
+        }
+    } else {
+        for &s in &sizes {
+            one(d, s, false);
+        }
+    }
+}
+
+/// Subband id of coefficient (x, y) after `levels` levels on a `w` x `h` array.
+fn subband(x: usize, y: usize, w: usize, h: usize, levels: usize) -> u8 {
+    let (mut lw, mut lh) = (w, h);
+    for l in 0..levels {
+        let (nw, nh) = (lw.div_ceil(2), lh.div_ceil(2));
+        if x >= nw || y >= nh {
+            return (l * 4 + (x >= nw) as usize + 2 * (y >= nh) as usize) as u8;
+        }
+        (lw, lh) = (nw, nh);
+    }
+    (levels * 4) as u8
+}
+
+const WAV_LEVELS: usize = 3;
 
 struct Run {
     hist: Vec<u32>,
@@ -403,6 +679,12 @@ struct Run {
     global_bits: f64,
     /// Sent least-squares weights: (tap, weight in 1/32 minus copy).
     wq_counts: HashMap<(usize, i32), u64>,
+    /// Wavelet motion-field levels: (subband, level) counts.
+    field_counts: HashMap<(u8, i32), u64>,
+    /// Mesh node vector differences (quarter-pel).
+    node_counts: HashMap<(i32, i32), u64>,
+    /// Encoder seconds.
+    secs: f64,
 }
 
 fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
@@ -421,12 +703,17 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
         mvd_counts: HashMap::new(),
         global_bits: 0.0,
         wq_counts: HashMap::new(),
+        field_counts: HashMap::new(),
+        node_counts: HashMap::new(),
+        secs: 0.0,
     };
+    let t0 = std::time::Instant::now();
     let lambda = q;
     let w_dct3d = dct_extrap_weights(4, 2);
     let mut recon: Vec<Frame> = vec![frames[0].clone()];
     // Motion field of each coded frame (towards its previous frame), quarter-pel.
     let mut mv_fields: Vec<Vec<(i32, i32)>> = vec![Vec::new()];
+    let mut prev_field: Option<Field> = None;
     for t in 1..frames.len() {
         let cur = &frames[t];
         let refr = &recon[t - 1];
@@ -472,6 +759,62 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
             fit_affine(&pts)
         } else {
             Affine::identity()
+        };
+        let field = if pred.field() {
+            let (smooth, grid, temporal) = match pred {
+                Pred::Dense(r, g) => (r as f32 / 100.0 * lambda, g, false),
+                Pred::Wav(_, r, g, t) => (r as f32 / 100.0 * lambda, g, t),
+                Pred::Mesh(g, r) => (r as f32 / 100.0 * lambda, g, false),
+                _ => unreachable!(),
+            };
+            let prev = if temporal { prev_field.as_ref() } else { None };
+            let mut f = estimate_field(&cur.y, &refr.y, &int_mv, mbw, mbh, smooth, grid, prev_field.as_ref());
+            if let Pred::Wav(st, ..) = pred {
+                let step = st as f32 / 100.0;
+                let (gw, gh) = (f.gw, f.gh);
+                for (ci, comp) in [&mut f.u, &mut f.v].into_iter().enumerate() {
+                    if let Some(p) = prev {
+                        let pc = if ci == 0 { &p.u } else { &p.v };
+                        comp.iter_mut().zip(pc).for_each(|(c, p)| *c -= p);
+                    }
+                    dwt2(comp, gw, gh, WAV_LEVELS, false);
+                    for (k, c) in comp.iter_mut().enumerate() {
+                        let l = (*c / step).round() as i32;
+                        let band = subband(k % gw, k / gw, gw, gh, WAV_LEVELS);
+                        *run.field_counts.entry((band, l)).or_default() += 1;
+                        *c = l as f32 * step;
+                    }
+                    dwt2(comp, gw, gh, WAV_LEVELS, true);
+                    if let Some(p) = prev {
+                        let pc = if ci == 0 { &p.u } else { &p.v };
+                        comp.iter_mut().zip(pc).for_each(|(c, p)| *c += p);
+                    }
+                }
+            }
+            if let Pred::Mesh(..) = pred {
+                let q4 = |x: f32| (x * 4.0).round() as i32;
+                let gw = f.gw;
+                let node = |i: isize, j: isize| -> (i32, i32) {
+                    if i < 0 || j < 0 || i >= gw as isize {
+                        (0, 0)
+                    } else {
+                        let k = j as usize * gw + i as usize;
+                        (q4(f.u[k]), q4(f.v[k]))
+                    }
+                };
+                let med = |p: i32, q2: i32, r: i32| p.max(q2).min(p.min(q2).max(r));
+                for j in 0..f.gh as isize {
+                    for i in 0..gw as isize {
+                        let (a, b, c) = (node(i - 1, j), node(i, j - 1), node(i + 1, j - 1));
+                        let n = node(i, j);
+                        *run.node_counts.entry((n.0 - med(a.0, b.0, c.0), n.1 - med(a.1, b.1, c.1))).or_default() += 1;
+                    }
+                }
+            }
+            prev_field = Some(f.clone());
+            Some(f)
+        } else {
+            None
         };
         let bg = if pred.bg() {
             let lo = t.saturating_sub(BG_WINDOW);
@@ -531,6 +874,62 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
                 }
                 let _ = int_sad[my * mbw + mx];
                 let mut mode = Mode::Mv;
+
+                // Split into smaller blocks, each with its own vector.
+                let mut subs: Vec<(i32, i32)> = Vec::new();
+                if let Some(n) = pred.split() {
+                    let per = 16 / n;
+                    let mut total = lambda * (1.0 + est_bits(mv.0 - mvp.0) + est_bits(mv.1 - mvp.1));
+                    let mut sp = [0f32; 256];
+                    for sb in 0..per * per {
+                        let (ox, oy) = ((sb % per) * n, (sb / per) * n);
+                        let pix = |m: (i32, i32)| -> Vec<f32> {
+                            (0..n * n)
+                                .map(|i| {
+                                    sample(&refr.y, (bx + ox + i % n) as f32 + m.0 as f32 / 4.0, (by + oy + i / n) as f32 + m.1 as f32 / 4.0)
+                                })
+                                .collect()
+                        };
+                        let cost = |m: (i32, i32)| -> f32 {
+                            let p = pix(m);
+                            (0..n * n).map(|i| (p[i] - src_y[(oy + i / n) * 16 + ox + i % n]).abs()).sum::<f32>()
+                                + lambda * (est_bits(m.0 - mv.0) + est_bits(m.1 - mv.1))
+                        };
+                        let mut best = (cost(mv), mv);
+                        for step in [8, 4, 2, 1] {
+                            let c0 = best.1;
+                            for dy in -1..=1 {
+                                for dx in -1..=1 {
+                                    let m = (c0.0 + dx * step, c0.1 + dy * step);
+                                    let c = cost(m);
+                                    if c < best.0 {
+                                        best = (c, m);
+                                    }
+                                }
+                            }
+                        }
+                        total += best.0;
+                        let p = pix(best.1);
+                        for i in 0..n * n {
+                            sp[(oy + i / n) * 16 + ox + i % n] = p[i];
+                        }
+                        subs.push(best.1);
+                    }
+                    if total < best_cost {
+                        (best_cost, best_pred, mode) = (total, sp, Mode::Split);
+                        for m in &subs {
+                            *run.mvd_counts.entry((m.0 - mv.0, m.1 - mv.1)).or_default() += 1;
+                        }
+                    }
+                }
+                if let Some(f) = &field {
+                    best_pred = std::array::from_fn(|i| {
+                        let (x, y) = ((bx + i % 16) as f32, (by + i / 16) as f32);
+                        let (du, dv) = f.at(x, y);
+                        sample(&refr.y, x + du, y + dv)
+                    });
+                    mode = Mode::Warp;
+                }
 
                 // Trajectory: (frame, displacement in luma pixels) for x1..x4.
                 let mut traj = [(t - 1, (mv.0 as f32 / 4.0, mv.1 as f32 / 4.0)); 4];
@@ -660,6 +1059,15 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
                         let (x, y) = ((cx0 + i % 8) as f32, (cy0 + i / 8) as f32);
                         match mode {
                             Mode::Mv => sample(rp, x + mv.0 as f32 / 8.0, y + mv.1 as f32 / 8.0),
+                            Mode::Split => {
+                                let n = pred.split().unwrap();
+                                let m = subs[((2 * (i / 8)) / n) * (16 / n) + (2 * (i % 8)) / n];
+                                sample(rp, x + m.0 as f32 / 8.0, y + m.1 as f32 / 8.0)
+                            }
+                            Mode::Warp => {
+                                let (du, dv) = field.as_ref().unwrap().at(2.0 * x + 0.5, 2.0 * y + 0.5);
+                                sample(rp, x + du / 2.0, y + dv / 2.0)
+                            }
                             m if m.uses_mv() => (0..3)
                                 .map(|k| {
                                     let (f, d) = traj[k];
@@ -740,6 +1148,7 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
         recon.push(rec);
         mv_fields.push(mvs);
     }
+    run.secs = t0.elapsed().as_secs_f64();
     run
 }
 
@@ -750,7 +1159,10 @@ fn main() {
     let qs: Vec<f32> = args[2].split(',').map(|s| s.parse().unwrap()).collect();
     let mut rd = Y4mReader::new(BufReader::new(File::open(path).unwrap())).unwrap();
     let mut frames: Vec<Frame> = Vec::new();
-    while let Some(b) = rd.next_frame().unwrap() {
+    let max_frames: usize = args.get(3).map_or(usize::MAX, |s| s.parse().unwrap());
+    while frames.len() < max_frames
+        && let Some(b) = rd.next_frame().unwrap()
+    {
         frames.push(Frame::from_i420(rd.width, rd.height, &b));
     }
     let nf = (frames.len() - 1) as f64;
@@ -769,7 +1181,15 @@ fn main() {
                 + r.global_bits
                 + (0..3)
                     .map(|k| entropy_bits(r.wq_counts.iter().filter(|e| e.0.0 == k).map(|e| *e.1)))
-                    .sum::<f64>();
+                    .sum::<f64>()
+                + {
+                    let mut bands: HashMap<u8, Vec<u64>> = HashMap::new();
+                    for (&(b, _), &c) in &r.field_counts {
+                        bands.entry(b).or_default().push(c);
+                    }
+                    bands.values().map(|v| entropy_bits(v.iter().copied())).sum::<f64>()
+                }
+                + entropy_bits(r.node_counts.values().copied());
             let mse: Vec<f64> = (0..3).map(|p| r.sse[p] / r.pixels[p] as f64).collect();
             let mut gauss = 0.0;
             for p in 0..3 {
@@ -790,12 +1210,14 @@ fn main() {
                     (Mode::Dct3d, "dct3d"),
                     (Mode::Back, "back"),
                     (Mode::Lsq, "lsq"),
+                    (Mode::Split, "split"),
+                    (Mode::Warp, "warp"),
                 ]
                     .iter()
                     .map(|(m, n)| format!("\"{n}\":{}", r.mode_counts.get(m).copied().unwrap_or(0)))
                     .collect();
             println!(
-                "{{\"pred\":\"{}\",\"q\":{q},\"mse\":[{:.4},{:.4},{:.4}],\"coef_bits\":{:.1},\"side_bits\":{:.1},\"gauss_bits\":{:.1},{}}}",
+                "{{\"pred\":\"{}\",\"q\":{q},\"mse\":[{:.4},{:.4},{:.4}],\"coef_bits\":{:.1},\"side_bits\":{:.1},\"gauss_bits\":{:.1},\"secs\":{:.2},{}}}",
                 pred.name(),
                 mse[0],
                 mse[1],
@@ -803,6 +1225,7 @@ fn main() {
                 coef_bits / nf,
                 side / nf,
                 gauss / nf,
+                r.secs,
                 modes.join(",")
             );
         }
