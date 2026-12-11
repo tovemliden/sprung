@@ -119,7 +119,9 @@ impl Affine {
 
 /// Least-squares affine fit of (src -> dst) point pairs, two rounds with
 /// outlier rejection (> 2 px). Identity if under-determined.
-fn fit_affine(pts: &[((f32, f32), (f32, f32))]) -> Affine {
+type Match = ((f32, f32), (f32, f32));
+
+fn fit_affine(pts: &[Match]) -> Affine {
     let solve3 = |m: [[f64; 4]; 3]| -> Option<[f64; 3]> {
         let mut m = m;
         for i in 0..3 {
