@@ -60,6 +60,17 @@
 //!   grid) coded losslessly like block vectors: each node against the median of
 //!   its left, top and top-right nodes, at empirical entropy.
 //!
+//! Cheaper motion (`qpel` prediction, only the vector coding changes):
+//! * `mvp:C+C..`: each vector is coded against the best of several
+//!   predictors, plus the index of the one used (entropy counted). The
+//!   spatial median is always candidate 0; C adds `col` (the same block's
+//!   vector in the previous frame), `proj` (previous frame's vectors moved
+//!   forward one frame at constant velocity), `tm` (decoder-side template
+//!   matching: the receiver searches the reference for the decoded 4-pixel
+//!   strip above and left of the block). Every candidate is also tried as
+//!   the vector itself, so a good guess costs only its index. `mvp:none`:
+//!   the spatial median alone, also tried as the vector (fair baseline).
+//!
 //! Also reported: `gauss`, the Gaussian reverse water-filling rate of the
 //! run's own residual components at its achieved distortion.
 //!
@@ -107,6 +118,8 @@ enum Pred {
     Wav(u32, u32, usize, bool),
     /// Node-coded motion field (mesh): node spacing, smoothness in 1/100.
     Mesh(usize, u32),
+    /// Motion-vector predictor candidates: 1 = col, 2 = proj, 4 = tm.
+    Mvp(u8),
 }
 
 impl Pred {
@@ -133,6 +146,15 @@ impl Pred {
                 let v: Vec<&str> = s[6..].split(':').collect();
                 Pred::Dense(hund(v[0]), v.get(1).map_or(4, |g| g.parse().unwrap()))
             }
+            _ if s.starts_with("mvp:") => Pred::Mvp(s[4..].split('+').fold(0, |m, c| {
+                m | match c {
+                    "col" => 1,
+                    "proj" => 2,
+                    "tm" => 4,
+                    "none" => 0,
+                    _ => panic!("unknown mvp candidate {c}"),
+                }
+            })),
             _ if s.starts_with("mesh:") => {
                 let v: Vec<&str> = s[5..].split(':').collect();
                 Pred::Mesh(v[0].parse().unwrap(), v.get(1).map_or(0, |r| hund(r)))
@@ -151,6 +173,10 @@ impl Pred {
             }
             Pred::Dense(r, g) => return format!("dense:{}:{g}", r as f32 / 100.0),
             Pred::Mesh(g, r) => return format!("mesh:{g}:{}", r as f32 / 100.0),
+            Pred::Mvp(m) => {
+                let v: Vec<&str> = [(1, "col"), (2, "proj"), (4, "tm")].iter().filter(|e| m & e.0 != 0).map(|e| e.1).collect();
+                return format!("mvp:{}", if v.is_empty() { "none".to_string() } else { v.join("+") });
+            }
             _ => {}
         }
         match self {
@@ -170,7 +196,7 @@ impl Pred {
             Pred::OracleMs => "oracle_ms",
             Pred::Blk8 => "blk8",
             Pred::Blk4 => "blk4",
-            Pred::Dense(..) | Pred::Wav(..) | Pred::Mesh(..) => unreachable!(),
+            Pred::Dense(..) | Pred::Wav(..) | Pred::Mesh(..) | Pred::Mvp(_) => unreachable!(),
         }
         .to_string()
     }
@@ -664,6 +690,71 @@ fn subband(x: usize, y: usize, w: usize, h: usize, levels: usize) -> u8 {
 
 const WAV_LEVELS: usize = 3;
 
+/// Decoder-side motion estimate for the macroblock at (bx, by): the vector
+/// (quarter-pel) whose reference best matches the already-decoded 4-pixel
+/// strip above and left of the block. Integer search +-8 around `guess`,
+/// then half and quarter-pel refinement. `guess` if there is no template.
+fn template_mv(rec: &Plane, refp: &Plane, bx: usize, by: usize, guess: (i32, i32)) -> (i32, i32) {
+    let mut px: Vec<(usize, usize)> = Vec::new();
+    if by >= 4 {
+        for y in by - 4..by {
+            for x in bx.saturating_sub(4)..(bx + 16).min(rec.width) {
+                px.push((x, y));
+            }
+        }
+    }
+    if bx >= 4 {
+        for y in by..by + 16 {
+            for x in bx - 4..bx {
+                px.push((x, y));
+            }
+        }
+    }
+    if px.is_empty() {
+        return guess;
+    }
+    let (w, h) = (refp.width as i32, refp.height as i32);
+    let int_cost = |dx: i32, dy: i32| -> u32 {
+        px.iter()
+            .map(|&(x, y)| {
+                let rx = (x as i32 + dx).clamp(0, w - 1) as usize;
+                let ry = (y as i32 + dy).clamp(0, h - 1) as usize;
+                (rec.at(x, y) as i32 - refp.at(rx, ry) as i32).unsigned_abs()
+            })
+            .sum()
+    };
+    let (gx, gy) = ((guess.0 as f32 / 4.0).round() as i32, (guess.1 as f32 / 4.0).round() as i32);
+    let mut best = (u32::MAX, gx, gy);
+    for dy in gy - 8..=gy + 8 {
+        for dx in gx - 8..=gx + 8 {
+            let c = int_cost(dx, dy);
+            if c < best.0 || (c == best.0 && (dx - gx).abs() + (dy - gy).abs() < (best.1 - gx).abs() + (best.2 - gy).abs()) {
+                best = (c, dx, dy);
+            }
+        }
+    }
+    let f_cost = |m: (i32, i32)| -> f32 {
+        px.iter()
+            .map(|&(x, y)| (rec.at(x, y) as f32 - sample(refp, x as f32 + m.0 as f32 / 4.0, y as f32 + m.1 as f32 / 4.0)).abs())
+            .sum()
+    };
+    let mut mv = (best.1 * 4, best.2 * 4);
+    let mut bc = f_cost(mv);
+    for step in [2, 1] {
+        let c0 = mv;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let m = (c0.0 + dx * step, c0.1 + dy * step);
+                let c = f_cost(m);
+                if c < bc {
+                    (bc, mv) = (c, m);
+                }
+            }
+        }
+    }
+    mv
+}
+
 struct Run {
     hist: Vec<u32>,
     escape_bits: f64,
@@ -683,6 +774,8 @@ struct Run {
     field_counts: HashMap<(u8, i32), u64>,
     /// Mesh node vector differences (quarter-pel).
     node_counts: HashMap<(i32, i32), u64>,
+    /// Index of the motion-vector predictor used, when there is a choice.
+    mvp_idx: [u64; 4],
     /// Encoder seconds.
     secs: f64,
 }
@@ -705,6 +798,7 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
         wq_counts: HashMap::new(),
         field_counts: HashMap::new(),
         node_counts: HashMap::new(),
+        mvp_idx: [0; 4],
         secs: 0.0,
     };
     let t0 = std::time::Instant::now();
@@ -830,6 +924,16 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
 
         let mut rec = cur.clone();
         let mut mvs = vec![(0i32, 0i32); mbw * mbh];
+        // Previous frame's vectors: co-located, and moved forward one frame.
+        let prev_mvs: Vec<(i32, i32)> = if t >= 2 { mv_fields[t - 1].clone() } else { vec![(0, 0); mbw * mbh] };
+        let mut proj = prev_mvs.clone();
+        for (k, &m) in prev_mvs.iter().enumerate() {
+            let cx = ((k % mbw) * 16 + 8) as f32 - m.0 as f32 / 4.0;
+            let cy = ((k / mbw) * 16 + 8) as f32 - m.1 as f32 / 4.0;
+            if cx >= 0.0 && cy >= 0.0 && cx < (mbw * 16) as f32 && cy < (mbh * 16) as f32 {
+                proj[(cy as usize / 16) * mbw + cx as usize / 16] = m;
+            }
+        }
         for my in 0..mbh {
             for mx in 0..mbw {
                 let (bx, by) = (mx * 16, my * 16);
@@ -847,13 +951,45 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
                 };
                 let (a, b, cc) = (get(mx as isize - 1, my as isize), get(mx as isize, my as isize - 1), get(mx as isize + 1, my as isize - 1));
                 let med = |p: i32, q2: i32, r: i32| p.max(q2).min(p.min(q2).max(r));
-                let mvp = (med(a.0, b.0, cc.0), med(a.1, b.1, cc.1));
+                let spatial = (med(a.0, b.0, cc.0), med(a.1, b.1, cc.1));
+                let mut cands = vec![spatial];
+                if let Pred::Mvp(m) = pred {
+                    let k = my * mbw + mx;
+                    if m & 1 != 0 {
+                        cands.push(prev_mvs[k]);
+                    }
+                    if m & 2 != 0 {
+                        cands.push(proj[k]);
+                    }
+                    if m & 4 != 0 {
+                        cands.push(template_mv(&rec.y, &refr.y, bx, by, spatial));
+                    }
+                }
+                let idx_bits = if cands.len() > 1 { (cands.len() as f32).log2() } else { 0.0 };
+                // Cheapest predictor for a vector: (estimated bits, index).
+                let mv_bits = |mv: (i32, i32)| -> (f32, usize) {
+                    cands
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| (est_bits(mv.0 - c.0) + est_bits(mv.1 - c.1), i))
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .unwrap()
+                };
 
                 // Motion vector candidate (integer, optionally refined).
                 let mut mv = int_mv[my * mbw + mx];
-                let mv_cost = |mv: (i32, i32), p: &[f32; 256]| sad_f(p) + lambda * (est_bits(mv.0 - mvp.0) + est_bits(mv.1 - mvp.1));
+                let mv_cost = |mv: (i32, i32), p: &[f32; 256]| sad_f(p) + lambda * (mv_bits(mv).0 + idx_bits);
                 let mut best_pred = mv_pred_luma(mv);
                 let mut best_cost = mv_cost(mv, &best_pred);
+                if matches!(pred, Pred::Mvp(_)) {
+                    for &c in &cands {
+                        let p = mv_pred_luma(c);
+                        let cost = mv_cost(c, &p);
+                        if cost < best_cost {
+                            (best_cost, best_pred, mv) = (cost, p, c);
+                        }
+                    }
+                }
                 if pred.subpel() {
                     for step in [2, 1] {
                         let centre = mv;
@@ -874,6 +1010,11 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
                 }
                 let _ = int_sad[my * mbw + mx];
                 let mut mode = Mode::Mv;
+                let (_, mvp_i) = mv_bits(mv);
+                let mvp = cands[mvp_i];
+                if cands.len() > 1 {
+                    run.mvp_idx[mvp_i] += 1;
+                }
 
                 // Split into smaller blocks, each with its own vector.
                 let mut subs: Vec<(i32, i32)> = Vec::new();
@@ -1189,7 +1330,8 @@ fn main() {
                     }
                     bands.values().map(|v| entropy_bits(v.iter().copied())).sum::<f64>()
                 }
-                + entropy_bits(r.node_counts.values().copied());
+                + entropy_bits(r.node_counts.values().copied())
+                + entropy_bits(r.mvp_idx.iter().copied());
             let mse: Vec<f64> = (0..3).map(|p| r.sse[p] / r.pixels[p] as f64).collect();
             let mut gauss = 0.0;
             for p in 0..3 {
@@ -1217,7 +1359,7 @@ fn main() {
                     .map(|(m, n)| format!("\"{n}\":{}", r.mode_counts.get(m).copied().unwrap_or(0)))
                     .collect();
             println!(
-                "{{\"pred\":\"{}\",\"q\":{q},\"mse\":[{:.4},{:.4},{:.4}],\"coef_bits\":{:.1},\"side_bits\":{:.1},\"gauss_bits\":{:.1},\"secs\":{:.2},{}}}",
+                "{{\"pred\":\"{}\",\"q\":{q},\"mse\":[{:.4},{:.4},{:.4}],\"coef_bits\":{:.1},\"side_bits\":{:.1},\"gauss_bits\":{:.1},\"secs\":{:.2},\"mvp_idx\":{:?},{}}}",
                 pred.name(),
                 mse[0],
                 mse[1],
@@ -1226,6 +1368,7 @@ fn main() {
                 side / nf,
                 gauss / nf,
                 r.secs,
+                r.mvp_idx,
                 modes.join(",")
             );
         }

@@ -82,3 +82,58 @@ Spend fewer bits on motion rather than finer motion:
 - decoder-side motion estimation: the receiver (which is strong) estimates
   motion from frames it already has, and the sender only corrects it where
   needed.
+
+# Follow-up: cheaper motion
+
+Tested next (`mvp:` sets in the ladder, same quick setup). Each block's
+vector is coded against the best of several predictors, plus the index of
+the one used, and every predictor is also tried as the vector itself:
+
+* `mvp:none`: the usual spatial median of the neighbouring blocks' vectors
+  only, but also tried as the vector. **This is the fair baseline**: the
+  older `qpel` search never tried it.
+* `col`: the same block's vector in the previous frame.
+* `proj`: the previous frame's vectors carried forward one frame at constant
+  velocity.
+* `tm`: decoder-side motion estimation by template matching: the receiver
+  searches the reference frame for the already-decoded 4-pixel strip above
+  and left of the block. Costs the receiver a search per block; no bits.
+
+BD-rate vs `mvp:none` (PSNR-Y, total bits; 30 frames, q = 5, 9, 16, 27):
+
+| clip | `qpel` (old search) | `col` | `proj` | `tm` | all three |
+|---|---:|---:|---:|---:|---:|
+| akiyo_cif | +1% | +0% | +0% | -0% | -0% |
+| crew_cif | +3% | -1% | -1% | -1% | -1% |
+| foreman_cif | +2% | +0% | +0% | -1% | -1% |
+| hall_monitor_cif | +3% | +0% | +0% | -1% | -1% |
+| news_cif | +1% | -0% | -0% | -1% | -1% |
+| pedestrian_360p | +1% | -0% | -0% | -1% | -1% |
+| shields_360p | +2% | -0% | -0% | -0% | -0% |
+| sintel_360p | +13% | -6% | -7% | +2% | -7% |
+
+Encoder time relative to `mvp:none`: `col` and `proj` 1.0–1.1x, `tm` 2.1x
+(the receiver pays the same search).
+
+## What this says
+
+1. **Correction to the study above:** most of the motion cost it measured
+   came from a weak search, not from motion being expensive. Letting the
+   search pick the predicted vector exactly cuts total bits by 1–13% (13% on
+   sintel). With that fixed, motion vectors are about 5% of all bits in
+   this sweep. The sintel low-rate side information also includes the
+   model's per-block energy class (about 2.3k bits per frame), which a real
+   coder would not send that way.
+2. **Motion from history gains 0–1%**, except sintel (animation with steady
+   camera motion): −6 to −7%. Cheap (a lookup), so worth keeping as an
+   extra predictor candidate.
+3. **Decoder-side template matching gains 0–1%** and doubles the search on
+   both sides. Not worth it.
+4. Since motion is now ~5% of the bits, no motion trick can save much more.
+   The remaining gap to x264 is in coding the residual: skipping unchanged
+   blocks, transform choice, context-adaptive entropy coding and
+   deblocking.
+
+The improved search (`mvp:none`) should be the ladder's baseline from now
+on; earlier tables used the weaker `qpel` search, which overstates the gap
+to x264 at low rates (most on sintel).
