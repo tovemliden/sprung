@@ -81,6 +81,17 @@
 //!   reconstruction), with exponential forgetting, starting from bilinear
 //! * `@aif+online`: online refitting starting from the offline filters
 //!
+//! Trained transforms (suffix options, combinable with `+`): residual 8x8
+//! blocks use a 64x64 KLT per transform set (luma, chroma) instead of the
+//! DCT (`klt.rs`).
+//! * `klt`: KLTs trained offline (`ladder --train-klt media/klt.txt clips..`),
+//!   read from `$SPRUNG_KLT` (default `media/klt.txt`; covariances in
+//!   `<file>.cov`)
+//! * `kltonline`: both ends refit the KLT after every frame from the
+//!   covariance of decoded residuals (forgetting 0.95 per frame), pulled
+//!   towards the offline covariance when `klt` is also given, else starting
+//!   from the DCT
+//!
 //! Also reported: `gauss`, the Gaussian reverse water-filling rate of the
 //! run's own residual components at its achieved distortion.
 //!
@@ -98,6 +109,9 @@ use std::io::BufReader;
 
 #[path = "../interp.rs"]
 mod interp;
+#[path = "../klt.rs"]
+mod klt;
+use klt::{Cov, Klt};
 use interp::{Interp, Stats, window};
 
 /// Options orthogonal to the predictor set.
@@ -105,6 +119,10 @@ use interp::{Interp, Stats, window};
 struct Opts {
     aif: bool,
     online: bool,
+    klt: bool,
+    kltonline: bool,
+    /// Training: collect residual covariances.
+    collect: bool,
 }
 
 impl Opts {
@@ -114,13 +132,15 @@ impl Opts {
             match t {
                 "aif" => o.aif = true,
                 "online" => o.online = true,
+                "klt" => o.klt = true,
+                "kltonline" => o.kltonline = true,
                 _ => panic!("unknown option {t}"),
             }
         }
         o
     }
     fn suffix(self) -> String {
-        let v: Vec<&str> = [(self.aif, "aif"), (self.online, "online")].iter().filter(|e| e.0).map(|e| e.1).collect();
+        let v: Vec<&str> = [(self.aif, "aif"), (self.online, "online"), (self.klt, "klt"), (self.kltonline, "kltonline")].iter().filter(|e| e.0).map(|e| e.1).collect();
         if v.is_empty() { String::new() } else { format!("@{}", v.join("+")) }
     }
 }
@@ -241,6 +261,113 @@ fn train_aif(paths: &[String], out: &str) {
     }
     cur_f.save(out);
 }
+
+fn klt_path() -> String {
+    std::env::var("SPRUNG_KLT").unwrap_or_else(|_| "media/klt.txt".to_string())
+}
+
+/// Offline KLT training: code each training clip with the base model at
+/// q = 9, collect residual covariances per transform set, eigendecompose.
+fn train_klt(paths: &[String], out: &str) {
+    let covs: Vec<(Cov, Vec<[f32; 64]>)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..4)
+            .map(|th| {
+                sc.spawn(move || {
+                    let mut c = Cov::new(KLT_SETS);
+                    let mut smp = Vec::new();
+                    for p in paths.iter().skip(th).step_by(4) {
+                        let fr = load(p, 90);
+                        let opts = Opts { collect: true, ..Opts::default() };
+                        let r = encode(&fr, Pred::Mvp(0), 9.0, opts);
+                        c.merge(&r.cov);
+                        smp.extend(r.samples);
+                    }
+                    (c, smp)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut c = Cov::new(KLT_SETS);
+    let mut samples: Vec<[f32; 64]> = Vec::new();
+    for (x, smp) in &covs {
+        c.merge(x);
+        samples.extend_from_slice(smp);
+    }
+    kmeans_report(&samples);
+    let sets: Vec<Klt> = (0..KLT_SETS).map(|k| Klt::from_cov(c.matrix(k))).collect();
+    // Energy compaction vs the DCT, for the log.
+    let dct = Klt::from_dct(&dct8());
+    for k in 0..KLT_SETS {
+        let a = c.matrix(k);
+        let var = |t: &Klt| -> Vec<f64> {
+            let mut v: Vec<f64> = t
+                .rows
+                .iter()
+                .map(|r| (0..64).map(|i| (0..64).map(|j| r[i] as f64 * a[i * 64 + j] * r[j] as f64).sum::<f64>()).sum::<f64>() / c.n[k])
+                .collect();
+            v.sort_by(|x, y| y.total_cmp(x));
+            v
+        };
+        // Coding gain proxy: mean log variance (Gaussian high-rate bits).
+        let lg = |v: &[f64]| v.iter().map(|x| x.max(1e-6).log2()).sum::<f64>() / 128.0;
+        eprintln!("set {k}: {} blocks; Gaussian high-rate gain of KLT over DCT {:.3} bits/coefficient", c.n[k], lg(&var(&dct)) - lg(&var(&sets[k])));
+    }
+    Klt::save(&sets, out);
+    let mut cs = String::new();
+    for k in 0..KLT_SETS {
+        let a = c.matrix(k);
+        cs += &a.iter().map(|v| format!("{:.6e}", v / c.n[k])).collect::<Vec<_>>().join(" ");
+        cs += "\n";
+    }
+    std::fs::write(format!("{out}.cov"), cs).unwrap();
+}
+
+/// Ceiling estimate for multiple trained transforms: Lloyd iterations
+/// (assign each block to the transform with the smallest coefficient L1
+/// norm, refit each transform as its cluster's KLT). Reports the mean
+/// log2 L1 per block relative to the DCT (a Laplacian rate proxy, in bits
+/// per coefficient) and the index cost.
+fn kmeans_report(samples: &[[f32; 64]]) {
+    let dct = Klt::from_dct(&dct8());
+    let l1 = |t: &Klt, x: &[f32; 64]| -> f32 { t.forward(x).iter().map(|v| v.abs()).sum::<f32>() + 1e-3 };
+    // Only blocks with real energy matter for rate.
+    let xs: Vec<&[f32; 64]> = samples.iter().filter(|x| x.iter().map(|v| v * v).sum::<f32>() > 64.0 * 4.0).collect();
+    let base: f64 = xs.iter().map(|x| (l1(&dct, x) as f64).log2()).sum::<f64>() / xs.len() as f64;
+    eprintln!("kmeans: {} blocks with energy (of {})", xs.len(), samples.len());
+    for k in [1usize, 2, 4, 8, 16] {
+        // Initialise: DCT, then KLTs of energy-sorted chunks.
+        let mut sets: Vec<Klt> = vec![dct.clone(); k];
+        let mut assign: Vec<usize> = (0..xs.len()).map(|i| i % k).collect();
+        for it in 0..8 {
+            let mut cov = Cov::new(k);
+            for (x, &a) in xs.iter().zip(&assign) {
+                cov.add(a, x);
+            }
+            for j in 0..k {
+                if cov.n[j] > 1000.0 {
+                    sets[j] = Klt::from_cov(cov.matrix(j));
+                }
+            }
+            let mut tot = 0.0;
+            for (i, x) in xs.iter().enumerate() {
+                let (b, v) = (0..k).map(|j| (j, l1(&sets[j], x))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+                assign[i] = b;
+                tot += (v as f64).log2();
+            }
+            let gain = (base - tot / xs.len() as f64) * 64.0;
+            if it == 7 || it == 0 {
+                eprintln!("  K={k} iter {it}: L1-rate proxy saves {gain:.2} bits per 8x8 block vs DCT; index costs {:.2}", (k as f64).log2());
+            }
+        }
+    }
+}
+
+fn load_cov(path: &str) -> Vec<Vec<f64>> {
+    std::fs::read_to_string(path).unwrap().lines().map(|l| l.split_whitespace().map(|x| x.parse().unwrap()).collect()).collect()
+}
+
+const KLT_SETS: usize = 2;
 
 fn load(path: &str, max_frames: usize) -> Vec<Frame> {
     let mut rd = Y4mReader::new(BufReader::new(File::open(path).unwrap())).unwrap();
@@ -945,6 +1072,10 @@ struct Run {
     mvp_idx: [u64; 4],
     /// Encoder seconds.
     secs: f64,
+    /// Residual covariances (training only).
+    cov: Cov,
+    /// Every 8th luma residual block (training only).
+    samples: Vec<[f32; 64]>,
 }
 
 fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
@@ -952,6 +1083,11 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
     let prior = if opts.aif { Interp::load(&aif_path()) } else { Interp::bilinear() };
     let mut filt = prior.clone();
     let mut ostats = Stats::new();
+    let use_klt = opts.klt || opts.kltonline;
+    let prior_tr: Vec<Klt> = if opts.klt { Klt::load(&klt_path()) } else { vec![Klt::from_dct(&dct8()); KLT_SETS] };
+    let prior_cov: Option<Vec<Vec<f64>>> = if opts.klt && opts.kltonline { Some(load_cov(&(klt_path() + ".cov"))) } else { None };
+    let mut tr = prior_tr.clone();
+    let mut ocov = Cov::new(KLT_SETS);
     let sad = sad16x16_for(features().best());
     let c = dct8();
     let mut run = Run {
@@ -971,6 +1107,8 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
         node_counts: HashMap::new(),
         mvp_idx: [0; 4],
         secs: 0.0,
+        cov: Cov::new(KLT_SETS),
+        samples: Vec::new(),
     };
     let t0 = std::time::Instant::now();
     let lambda = q;
@@ -1417,7 +1555,16 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
                 }
                 let coefs: Vec<[f32; 64]> = blocks
                     .iter()
-                    .map(|(_, _, _, p, s)| fdct(&c, &std::array::from_fn(|i| s[i] - p[i])))
+                    .map(|(plane, _, _, p, s)| {
+                        let res: [f32; 64] = std::array::from_fn(|i| s[i] - p[i]);
+                        if opts.collect {
+                            run.cov.add((*plane > 0) as usize, &res);
+                            if *plane == 0 && run.cov.n[0] as u64 % 8 == 0 {
+                                run.samples.push(res);
+                            }
+                        }
+                        if use_klt { tr[(*plane > 0) as usize].forward(&res) } else { fdct(&c, &res) }
+                    })
                     .collect();
                 let ms = coefs[..4].iter().flat_map(|b| b.iter()).map(|v| (v * v) as f64).sum::<f64>() / 256.0;
                 let class = if ms < 0.25 { 0 } else { ((ms.log2().floor() as i64) + 3).clamp(1, CLASSES as i64 - 1) as usize };
@@ -1445,7 +1592,10 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
                         run.hist[comp * WIDTH + (l.clamp(-LMAX, LMAX) + LMAX) as usize] += 1;
                         deq[f] = l as f32 * q;
                     }
-                    let r = idct(&c, &deq);
+                    let r = if use_klt { tr[(*plane > 0) as usize].inverse(&deq) } else { idct(&c, &deq) };
+                    if opts.kltonline && coded {
+                        ocov.add((*plane > 0) as usize, &r);
+                    }
                     let out: [u8; 64] = std::array::from_fn(|i| (p[i] + r[i]).round().clamp(0.0, 255.0) as u8);
                     for i in 0..64 {
                         run.sse[*plane] += (s[i] as f64 - out[i] as f64).powi(2);
@@ -1461,6 +1611,21 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
                         dstp.data[o..o + 8].copy_from_slice(&out[r * 8..r * 8 + 8]);
                     }
                 }
+            }
+        }
+        if opts.kltonline {
+            // Decoder-side refit of the transforms from decoded residuals.
+            ocov.scale(0.95);
+            for k in 0..KLT_SETS {
+                let mut a = ocov.matrix(k);
+                if let Some(pc) = &prior_cov {
+                    for i in 0..64 * 64 {
+                        a[i] += 200.0 * pc[k][i];
+                    }
+                } else if ocov.n[k] < 500.0 {
+                    continue;
+                }
+                tr[k] = Klt::from_cov(a);
             }
         }
         if opts.online {
@@ -1493,6 +1658,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args[0] == "--train-aif" {
         return train_aif(&args[2..], &args[1]);
+    }
+    if args[0] == "--train-klt" {
+        return train_klt(&args[2..], &args[1]);
     }
     let path = &args[0];
     let preds: Vec<(Pred, Opts)> = args[1]

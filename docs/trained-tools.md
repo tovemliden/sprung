@@ -69,3 +69,45 @@ Findings:
   footage.
 * The encoder can choose bilinear, offline or online per stream (or per
   frame) at no cost; the best of the three gives −1% to −14%.
+
+## 2. Transforms
+
+The fixed 8x8 DCT replaced by trained 64x64 KLTs (eigenvectors of the
+residual covariance; one for luma, one for chroma; `crates/sprung-bench/src/klt.rs`).
+Training: `ladder --train-klt media/klt.txt media/train/*.y4m` codes the
+training clips with the base model at q = 9 and collects 3.5M luma and 1.8M
+chroma residual blocks.
+
+* Predicted gain of one KLT over the DCT (Gaussian, high rate): 0.018 bits
+  per luma coefficient, 0.044 per chroma coefficient. Averaged over many
+  blocks, residuals look like what the DCT already assumes.
+* Measured (BD-rate vs DCT, 90 frames): offline KLT 0% to +2%; KLT refit
+  online from decoded residuals +4% to +9% (quantized residuals are a
+  biased sample); both +3% to +8%.
+
+| clip | offline KLT | online KLT | online from offline |
+|---|---:|---:|---:|
+| akiyo_cif | +2% | +9% | +8% |
+| foreman_cif | +0% | +4% | +3% |
+| hall_monitor_cif | +2% | +6% | +5% |
+| shields_360p | +1% | +4% | +4% |
+
+* Several trained transforms with a per-block choice (as VVC's multiple
+  transform selection) were estimated before building them: Lloyd
+  iterations on 293k training blocks with energy, each block picking the
+  transform with the sparsest coefficients (L1 rate proxy), each transform
+  refit as its cluster's KLT. Savings per 8x8 block vs the DCT, against the
+  cost of the index:
+
+| transforms | proxy saving (bits/block) | index (bits/block) |
+|---:|---:|---:|
+| 1 | -0.81 | 0 |
+| 2 | 0.76 | 1 |
+| 4 | 2.25 | 2 |
+| 8 | 3.67 | 3 |
+| 16 | 4.85 | 4 |
+
+  At most ~0.85 bits per block net, on training data, with an optimistic
+  proxy: under 2% of a typical block's bits. Not built.
+
+**Transforms are not where training pays.** The DCT stays.
