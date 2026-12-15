@@ -107,6 +107,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 
+#[path = "../gap.rs"]
+mod gap;
 #[path = "../interp.rs"]
 mod interp;
 #[path = "../klt.rs"]
@@ -1076,6 +1078,13 @@ struct Run {
     cov: Cov,
     /// Every 8th luma residual block (training only).
     samples: Vec<[f32; 64]>,
+    gap: gap::Gap,
+    /// Integer search positions evaluated (16x16 SADs).
+    me_pos: u64,
+    /// 16x16 luma predictions built (sub-pel interpolation + SAD).
+    pred_evals: std::cell::Cell<u64>,
+    /// 8x8 transforms (forward + inverse).
+    xforms: u64,
 }
 
 fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
@@ -1109,6 +1118,10 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
         secs: 0.0,
         cov: Cov::new(KLT_SETS),
         samples: Vec::new(),
+        gap: gap::Gap::new(frames[0].y.width, frames[0].y.height, COMPS),
+        me_pos: 0,
+        pred_evals: std::cell::Cell::new(0),
+        xforms: 0,
     };
     let t0 = std::time::Instant::now();
     let lambda = q;
@@ -1120,6 +1133,7 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
     for t in 1..frames.len() {
         let cur = &frames[t];
         let refr = &recon[t - 1];
+        run.gap.begin_frame(cur);
         let (w, h) = (cur.y.width, cur.y.height);
         let (mbw, mbh) = (w / 16, h / 16);
 
@@ -1139,6 +1153,7 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
                             if x < 0 || y < 0 || x + 16 > w as i32 || y + 16 > h as i32 {
                                 continue;
                             }
+                            run.me_pos += 1;
                             let s = sad(&cur.y.data[o..], w, &refr.y.data[y as usize * w + x as usize..], w);
                             if s < best.0 || (s == best.0 && dx.abs() + dy.abs() < best.1.abs() + best.2.abs()) {
                                 best = (s, dx, dy);
@@ -1248,7 +1263,9 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
             for mx in 0..mbw {
                 let (bx, by) = (mx * 16, my * 16);
                 let src_y: [f32; 256] = std::array::from_fn(|i| cur.y.at(bx + i % 16, by + i / 16) as f32);
+                let pred_evals = &run.pred_evals;
                 let mv_pred_luma = |mv: (i32, i32)| -> [f32; 256] {
+                    pred_evals.set(pred_evals.get() + 1);
                     std::array::from_fn(|i| {
                         if use_filter {
                             filt.px(&refr.y, bx + i % 16, by + i / 16, mv)
@@ -1559,7 +1576,7 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
                         let res: [f32; 64] = std::array::from_fn(|i| s[i] - p[i]);
                         if opts.collect {
                             run.cov.add((*plane > 0) as usize, &res);
-                            if *plane == 0 && run.cov.n[0] as u64 % 8 == 0 {
+                            if *plane == 0 && (run.cov.n[0] as u64).is_multiple_of(8) {
                                 run.samples.push(res);
                             }
                         }
@@ -1593,6 +1610,8 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
                         deq[f] = l as f32 * q;
                     }
                     let r = if use_klt { tr[(*plane > 0) as usize].inverse(&deq) } else { idct(&c, &deq) };
+                    run.xforms += 2;
+                    run.gap.block(*plane, class, *x0, *y0, (plane * CLASSES + class) * 64, &levels, co, &deq);
                     if opts.kltonline && coded {
                         ocov.add((*plane > 0) as usize, &r);
                     }
@@ -1647,6 +1666,7 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
             }
             filt = ostats.solve(&prior, online_param("SPRUNG_ONLINE_RIDGE", 0.01), 200.0);
         }
+        run.gap.end_frame(cur, &rec);
         recon.push(rec);
         mv_fields.push(mvs);
     }
@@ -1732,7 +1752,7 @@ fn main() {
                     .map(|(m, n)| format!("\"{n}\":{}", r.mode_counts.get(m).copied().unwrap_or(0)))
                     .collect();
             println!(
-                "{{\"pred\":\"{}\",\"q\":{q},\"mse\":[{:.4},{:.4},{:.4}],\"coef_bits\":{:.1},\"side_bits\":{:.1},\"gauss_bits\":{:.1},\"secs\":{:.2},\"mvp_idx\":{:?},{}}}",
+                "{{\"pred\":\"{}\",\"q\":{q},\"mse\":[{:.4},{:.4},{:.4}],\"coef_bits\":{:.1},\"side_bits\":{:.1},\"gauss_bits\":{:.1},\"secs\":{:.2},\"mvp_idx\":{:?},\"gap\":{},{}}}",
                 pred.name() + &opts.suffix(),
                 mse[0],
                 mse[1],
@@ -1742,8 +1762,30 @@ fn main() {
                 gauss / nf,
                 r.secs,
                 r.mvp_idx,
+                gap_json(&r, &frames, nf),
                 modes.join(",")
             );
         }
     }
+}
+
+/// Gap-analysis fields (see `docs/gap.md`), per coded frame.
+fn gap_json(r: &Run, frames: &[Frame], nf: f64) -> String {
+    let g = &r.gap;
+    let mbs = ((frames[0].y.width / 16) * (frames[0].y.height / 16)) as f64 * nf;
+    let ctx: Vec<String> = gap::CONTEXT_NAMES.iter().zip(g.bits()).map(|(n, b)| format!("\"{n}\":{:.1}", b / nf)).collect();
+    format!(
+        "{{\"adaptive\":{{{}}},\"slb\":{:.1},\"split\":[{:.1},{:.1},{:.1}],\"wmse\":{:.4},\"c_out_frac\":{:.4},\"me_pos_mb\":{:.1},\"pred_mb\":{:.2},\"xform_mb\":{:.2},\"symbols\":{:.0}}}",
+        ctx.join(","),
+        g.shannon_lower_bound() / nf,
+        g.split_bits[0] / nf,
+        g.split_bits[1] / nf,
+        g.split_bits[2] / nf,
+        g.weighted_mse(),
+        g.n_c_out as f64 / (g.n_c_in + g.n_c_out).max(1) as f64,
+        r.me_pos as f64 / mbs,
+        r.pred_evals.get() as f64 / mbs,
+        r.xforms as f64 / mbs,
+        g.symbols as f64 / nf,
+    )
 }

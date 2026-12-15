@@ -18,7 +18,8 @@ differ:
 | Network | Datacenter / LAN: low loss, fast links |
 | Return path | Always: every receiver can acknowledge and report back to the sender |
 | Bandwidth goal | Total volume/cost across many streams (links are not narrow, so per-frame size spikes matter little for latency) |
-| Consumers | Humans watching; receivers are strong |
+| Consumers | Humans watching, and vision models on the receiver; receivers are strong |
+| Colour | Mostly wood: colours outside the wood range need little colour depth, but must still decode as non-wood (`docs/objective.md`) |
 | Learning | No decoder-side (online) learning: drift, loss and late-join risks. Offline-trained tables shipped with the decoder are allowed |
 
 ## Original goals and constraints
