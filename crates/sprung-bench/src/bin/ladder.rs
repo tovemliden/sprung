@@ -71,6 +71,16 @@
 //!   the vector itself, so a good guess costs only its index. `mvp:none`:
 //!   the spatial median alone, also tried as the vector (fair baseline).
 //!
+//! Trained interpolation (suffix on any set, e.g. `mvp:none@aif`): luma
+//! sub-pel prediction of block vectors uses 6x6 filters per quarter-pel
+//! phase (`interp.rs`) instead of bilinear.
+//! * `@aif`: filters trained offline (`ladder --train-aif out.txt clips..`),
+//!   read from `$SPRUNG_AIF` (default `media/aif.txt`)
+//! * `@online`: both ends refit the filters after every frame from decoded
+//!   data only (previous reconstruction, transmitted vectors, new
+//!   reconstruction), with exponential forgetting, starting from bilinear
+//! * `@aif+online`: online refitting starting from the offline filters
+//!
 //! Also reported: `gauss`, the Gaussian reverse water-filling rate of the
 //! run's own residual components at its achieved distortion.
 //!
@@ -85,6 +95,163 @@ use sprung_kernels::sad::sad16x16_for;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
+
+#[path = "../interp.rs"]
+mod interp;
+use interp::{Interp, Stats, window};
+
+/// Options orthogonal to the predictor set.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+struct Opts {
+    aif: bool,
+    online: bool,
+}
+
+impl Opts {
+    fn parse(s: &str) -> Opts {
+        let mut o = Opts::default();
+        for t in s.split('+') {
+            match t {
+                "aif" => o.aif = true,
+                "online" => o.online = true,
+                _ => panic!("unknown option {t}"),
+            }
+        }
+        o
+    }
+    fn suffix(self) -> String {
+        let v: Vec<&str> = [(self.aif, "aif"), (self.online, "online")].iter().filter(|e| e.0).map(|e| e.1).collect();
+        if v.is_empty() { String::new() } else { format!("@{}", v.join("+")) }
+    }
+}
+
+/// Online refit: per-frame forgetting factor and ridge pull towards the
+/// starting filters (overridable by `SPRUNG_ONLINE_DECAY` / `_RIDGE`).
+fn online_param(name: &str, default: f64) -> f64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn aif_path() -> String {
+    std::env::var("SPRUNG_AIF").unwrap_or_else(|_| "media/aif.txt".to_string())
+}
+
+/// Offline training of the interpolation filters on source frames: integer
+/// full search, then quarter-pel refinement with the current filters, then a
+/// least-squares refit; three rounds. Frame pairs every 3 frames, every 4th
+/// pixel of a block as a sample.
+fn train_aif(paths: &[String], out: &str) {
+    let clips: Vec<Vec<Frame>> = paths.iter().map(|p| load(p, 90)).collect();
+    let sad = sad16x16_for(features().best());
+    // Integer vectors, once.
+    let ints: Vec<Vec<Vec<(i32, i32)>>> = clips
+        .iter()
+        .map(|fr| {
+            (1..fr.len())
+                .step_by(3)
+                .map(|t| {
+                    let (cur, prv) = (&fr[t].y, &fr[t - 1].y);
+                    let (w, h) = (cur.width, cur.height);
+                    let mut v = Vec::new();
+                    for by in (0..h - 15).step_by(16) {
+                        for bx in (0..w - 15).step_by(16) {
+                            let o = by * w + bx;
+                            let mut best = (sad(&cur.data[o..], w, &prv.data[o..], w), 0, 0);
+                            for dy in -16i32..=16 {
+                                for dx in -16i32..=16 {
+                                    let (x, y) = (bx as i32 + dx, by as i32 + dy);
+                                    if x < 0 || y < 0 || x + 16 > w as i32 || y + 16 > h as i32 {
+                                        continue;
+                                    }
+                                    let s = sad(&cur.data[o..], w, &prv.data[y as usize * w + x as usize..], w);
+                                    if s < best.0 {
+                                        best = (s, dx, dy);
+                                    }
+                                }
+                            }
+                            v.push((best.1 * 4, best.2 * 4));
+                        }
+                    }
+                    v
+                })
+                .collect()
+        })
+        .collect();
+    let mut cur_f = Interp::bilinear();
+    for round in 0..3 {
+        let parts: Vec<(Stats, f64, f64)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..4)
+                .map(|th| {
+                    let (clips, ints, f) = (&clips, &ints, &cur_f);
+                    sc.spawn(move || {
+                        let mut st = Stats::new();
+                        let (mut sad_sum, mut cnt) = (0.0, 0.0);
+                        for c in (th..clips.len()).step_by(4) {
+                            let fr = &clips[c];
+                            for (pi, t) in (1..fr.len()).step_by(3).enumerate() {
+                                let (cur, prv) = (&fr[t].y, &fr[t - 1].y);
+                                let w = cur.width;
+                                for (k, &m0) in ints[c][pi].iter().enumerate() {
+                                    let (bx, by) = ((k % (w / 16)) * 16, (k / (w / 16)) * 16);
+                                    let cost = |m: (i32, i32)| -> f32 {
+                                        (0..256).map(|i| (f.px(prv, bx + i % 16, by + i / 16, m) - cur.at(bx + i % 16, by + i / 16) as f32).abs()).sum()
+                                    };
+                                    let mut best = (cost(m0), m0);
+                                    for step in [2, 1] {
+                                        let c0 = best.1;
+                                        for dy in -1..=1 {
+                                            for dx in -1..=1 {
+                                                let m = (c0.0 + dx * step, c0.1 + dy * step);
+                                                let cc = cost(m);
+                                                if cc < best.0 {
+                                                    best = (cc, m);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    sad_sum += best.0 as f64;
+                                    cnt += 256.0;
+                                    let m = best.1;
+                                    let ph = ((m.1 & 3) * 4 + (m.0 & 3)) as usize;
+                                    if ph == 0 {
+                                        continue;
+                                    }
+                                    for i in (0..256).filter(|i| i % 2 == 0 && (i / 16) % 2 == 0) {
+                                        let (x, y) = (bx + i % 16, by + i / 16);
+                                        let win = window(prv, x as i32 + (m.0 >> 2), y as i32 + (m.1 >> 2));
+                                        st.add(ph, &win, cur.at(x, y) as f32);
+                                    }
+                                }
+                            }
+                        }
+                        (st, sad_sum, cnt)
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut st = Stats::new();
+        let (mut s, mut n) = (0.0, 0.0);
+        for (p, a, b) in &parts {
+            st.merge(p);
+            s += a;
+            n += b;
+        }
+        eprintln!("round {round}: mean abs error {:.4} with current filters; samples per phase {:?}", s / n, st.n.iter().map(|v| *v as u64).collect::<Vec<_>>());
+        cur_f = st.solve(&cur_f, 1e-4, 1000.0);
+    }
+    cur_f.save(out);
+}
+
+fn load(path: &str, max_frames: usize) -> Vec<Frame> {
+    let mut rd = Y4mReader::new(BufReader::new(File::open(path).unwrap())).unwrap();
+    let mut frames = Vec::new();
+    while frames.len() < max_frames
+        && let Some(b) = rd.next_frame().unwrap()
+    {
+        frames.push(Frame::from_i420(rd.width, rd.height, &b));
+    }
+    frames
+}
 
 const CLASSES: usize = 8;
 const COMPS: usize = 3 * CLASSES * 64;
@@ -780,7 +947,11 @@ struct Run {
     secs: f64,
 }
 
-fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
+fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
+    let use_filter = opts.aif || opts.online;
+    let prior = if opts.aif { Interp::load(&aif_path()) } else { Interp::bilinear() };
+    let mut filt = prior.clone();
+    let mut ostats = Stats::new();
     let sad = sad16x16_for(features().best());
     let c = dct8();
     let mut run = Run {
@@ -924,6 +1095,7 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
 
         let mut rec = cur.clone();
         let mut mvs = vec![(0i32, 0i32); mbw * mbh];
+        let mut mv_mode = vec![false; mbw * mbh];
         // Previous frame's vectors: co-located, and moved forward one frame.
         let prev_mvs: Vec<(i32, i32)> = if t >= 2 { mv_fields[t - 1].clone() } else { vec![(0, 0); mbw * mbh] };
         let mut proj = prev_mvs.clone();
@@ -940,7 +1112,11 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
                 let src_y: [f32; 256] = std::array::from_fn(|i| cur.y.at(bx + i % 16, by + i / 16) as f32);
                 let mv_pred_luma = |mv: (i32, i32)| -> [f32; 256] {
                     std::array::from_fn(|i| {
-                        sample(&refr.y, (bx + i % 16) as f32 + mv.0 as f32 / 4.0, (by + i / 16) as f32 + mv.1 as f32 / 4.0)
+                        if use_filter {
+                            filt.px(&refr.y, bx + i % 16, by + i / 16, mv)
+                        } else {
+                            sample(&refr.y, (bx + i % 16) as f32 + mv.0 as f32 / 4.0, (by + i / 16) as f32 + mv.1 as f32 / 4.0)
+                        }
                     })
                 };
                 let sad_f = |p: &[f32; 256]| -> f32 { p.iter().zip(&src_y).map(|(a, b)| (a - b).abs()).sum() };
@@ -1176,6 +1352,7 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
                     }
                 }
                 let _ = best_cost;
+                mv_mode[my * mbw + mx] = mode == Mode::Mv;
                 *run.mode_counts.entry(mode).or_default() += 1;
                 match mode {
                     m if m.uses_mv() => {
@@ -1286,6 +1463,25 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
                 }
             }
         }
+        if opts.online {
+            // Decoder-side refit: new reconstruction against the previous one
+            // through the transmitted vectors.
+            ostats.scale(online_param("SPRUNG_ONLINE_DECAY", 0.95));
+            for k in 0..mbw * mbh {
+                let m = mvs[k];
+                let ph = ((m.1 & 3) * 4 + (m.0 & 3)) as usize;
+                if !mv_mode[k] || ph == 0 {
+                    continue;
+                }
+                let (bx, by) = ((k % mbw) * 16, (k / mbw) * 16);
+                for i in (0..256).filter(|i| i % 2 == 0 && (i / 16) % 2 == 0) {
+                    let (x, y) = (bx + i % 16, by + i / 16);
+                    let win = window(&recon[t - 1].y, x as i32 + (m.0 >> 2), y as i32 + (m.1 >> 2));
+                    ostats.add(ph, &win, rec.y.at(x, y) as f32);
+                }
+            }
+            filt = ostats.solve(&prior, online_param("SPRUNG_ONLINE_RIDGE", 0.01), 200.0);
+        }
         recon.push(rec);
         mv_fields.push(mvs);
     }
@@ -1295,8 +1491,17 @@ fn encode(frames: &[Frame], pred: Pred, q: f32) -> Run {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args[0] == "--train-aif" {
+        return train_aif(&args[2..], &args[1]);
+    }
     let path = &args[0];
-    let preds: Vec<Pred> = args[1].split(',').map(Pred::parse).collect();
+    let preds: Vec<(Pred, Opts)> = args[1]
+        .split(',')
+        .map(|s| match s.split_once('@') {
+            Some((p, o)) => (Pred::parse(p), Opts::parse(o)),
+            None => (Pred::parse(s), Opts::default()),
+        })
+        .collect();
     let qs: Vec<f32> = args[2].split(',').map(|s| s.parse().unwrap()).collect();
     let mut rd = Y4mReader::new(BufReader::new(File::open(path).unwrap())).unwrap();
     let mut frames: Vec<Frame> = Vec::new();
@@ -1307,9 +1512,9 @@ fn main() {
         frames.push(Frame::from_i420(rd.width, rd.height, &b));
     }
     let nf = (frames.len() - 1) as f64;
-    for &pred in &preds {
+    for &(pred, opts) in &preds {
         for &q in &qs {
-            let r = encode(&frames, pred, q);
+            let r = encode(&frames, pred, q, opts);
             let coef_bits: f64 =
                 (0..COMPS).map(|k| entropy_bits(r.hist[k * WIDTH..(k + 1) * WIDTH].iter().map(|&x| x as u64))).sum::<f64>()
                     + r.escape_bits;
@@ -1360,7 +1565,7 @@ fn main() {
                     .collect();
             println!(
                 "{{\"pred\":\"{}\",\"q\":{q},\"mse\":[{:.4},{:.4},{:.4}],\"coef_bits\":{:.1},\"side_bits\":{:.1},\"gauss_bits\":{:.1},\"secs\":{:.2},\"mvp_idx\":{:?},{}}}",
-                pred.name(),
+                pred.name() + &opts.suffix(),
                 mse[0],
                 mse[1],
                 mse[2],
