@@ -4,7 +4,24 @@ Status: **phase 1a** done (intra-only codec v0 works end to end); strategy study
 the "Decisions" heading is a proposal backed by the measurements in
 [phase0-results.md](phase0-results.md), not a frozen spec.
 
-## Goals and constraints
+## Deployment requirements (2026-12-15, from the project owner)
+
+These supersede the earlier assumptions in the table below where they
+differ:
+
+| | |
+|---|---|
+| Source | Fixed Axis cameras; a fixed region of interest, perspective-corrected (warped) on the camera |
+| Frames | 1024x1024, at most 25 fps, typically 10 fps |
+| **Encoder location** | **On the camera** (ARM SoC), not on x86 servers. AVX-512/AMX apply only to receivers |
+| Latency | Below 50 ms end to end, preferably |
+| Network | Datacenter / LAN: low loss, fast links |
+| Return path | Always: every receiver can acknowledge and report back to the sender |
+| Bandwidth goal | Total volume/cost across many streams (links are not narrow, so per-frame size spikes matter little for latency) |
+| Consumers | Humans watching; receivers are strong |
+| Learning | No decoder-side (online) learning: drift, loss and late-join risks. Offline-trained tables shipped with the decoder are allowed |
+
+## Original goals and constraints
 
 | | |
 |---|---|
