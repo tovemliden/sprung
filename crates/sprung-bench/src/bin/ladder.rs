@@ -123,6 +123,10 @@ struct Opts {
     online: bool,
     klt: bool,
     kltonline: bool,
+    /// Integer motion search: 0 full ±16, 1 fast (predicted candidates + ±1),
+    /// 2 receiver-provided vectors (no search), 3 receiver vectors + sub-pel,
+    /// 4 fast + sub-pel offset from a parabola through neighbouring integer SADs.
+    search: u8,
     /// Training: collect residual covariances.
     collect: bool,
 }
@@ -136,13 +140,30 @@ impl Opts {
                 "online" => o.online = true,
                 "klt" => o.klt = true,
                 "kltonline" => o.kltonline = true,
+                "fast" => o.search = 1,
+                "rx" => o.search = 2,
+                "rxr" => o.search = 3,
+                "fastp" => o.search = 4,
                 _ => panic!("unknown option {t}"),
             }
         }
         o
     }
     fn suffix(self) -> String {
-        let v: Vec<&str> = [(self.aif, "aif"), (self.online, "online"), (self.klt, "klt"), (self.kltonline, "kltonline")].iter().filter(|e| e.0).map(|e| e.1).collect();
+        let v: Vec<&str> = [
+            (self.aif, "aif"),
+            (self.online, "online"),
+            (self.klt, "klt"),
+            (self.kltonline, "kltonline"),
+            (self.search == 1, "fast"),
+            (self.search == 2, "rx"),
+            (self.search == 3, "rxr"),
+            (self.search == 4, "fastp"),
+        ]
+        .iter()
+        .filter(|e| e.0)
+        .map(|e| e.1)
+        .collect();
         if v.is_empty() { String::new() } else { format!("@{}", v.join("+")) }
     }
 }
@@ -1081,6 +1102,8 @@ struct Run {
     gap: gap::Gap,
     /// Integer search positions evaluated (16x16 SADs).
     me_pos: u64,
+    /// Receiver-side search positions (search modes rx, rxr).
+    rx_pos: u64,
     /// 16x16 luma predictions built (sub-pel interpolation + SAD).
     pred_evals: std::cell::Cell<u64>,
     /// 8x8 transforms (forward + inverse).
@@ -1120,6 +1143,7 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
         samples: Vec::new(),
         gap: gap::Gap::new(frames[0].y.width, frames[0].y.height, COMPS),
         me_pos: 0,
+        rx_pos: 0,
         pred_evals: std::cell::Cell::new(0),
         xforms: 0,
     };
@@ -1140,12 +1164,121 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
         // Integer motion search for every macroblock (also feeds the global fit).
         let mut int_mv = vec![(0i32, 0i32); mbw * mbh];
         let mut int_sad = vec![0u32; mbw * mbh];
+        // Receiver-side estimate (search >= 2): full search between the two
+        // latest decoded frames, projected one frame forward (constant
+        // velocity). Its work is the receiver's, counted apart.
+        let rx_mv: Vec<(i32, i32)> = if matches!(opts.search, 2 | 3) && t >= 2 {
+            let (a, b) = (&recon[t - 1].y, &recon[t - 2].y);
+            let mut field = vec![(0i32, 0i32); mbw * mbh];
+            for k in 0..mbw * mbh {
+                let (bx, by) = ((k % mbw) * 16, (k / mbw) * 16);
+                let o = by * w + bx;
+                let mut best = (sad(&a.data[o..], w, &b.data[o..], w), 0i32, 0i32);
+                for dy in -16i32..=16 {
+                    for dx in -16i32..=16 {
+                        let (x, y) = (bx as i32 + dx, by as i32 + dy);
+                        if x < 0 || y < 0 || x + 16 > w as i32 || y + 16 > h as i32 {
+                            continue;
+                        }
+                        run.rx_pos += 1;
+                        let s = sad(&a.data[o..], w, &b.data[y as usize * w + x as usize..], w);
+                        if s < best.0 || (s == best.0 && dx.abs() + dy.abs() < best.1.abs() + best.2.abs()) {
+                            best = (s, dx, dy);
+                        }
+                    }
+                }
+                field[k] = (best.1 * 4, best.2 * 4);
+            }
+            let mut proj = field.clone();
+            for (k, &m) in field.iter().enumerate() {
+                let cx = ((k % mbw) * 16 + 8) as f32 - m.0 as f32 / 4.0;
+                let cy = ((k / mbw) * 16 + 8) as f32 - m.1 as f32 / 4.0;
+                if cx >= 0.0 && cy >= 0.0 && cx < (mbw * 16) as f32 && cy < (mbh * 16) as f32 {
+                    proj[(cy as usize / 16) * mbw + cx as usize / 16] = m;
+                }
+            }
+            proj
+        } else {
+            vec![(0, 0); mbw * mbh]
+        };
+        let prev_mv_field: Vec<(i32, i32)> = if t >= 2 { mv_fields[t - 1].clone() } else { vec![(0, 0); mbw * mbh] };
         for my in 0..mbh {
             for mx in 0..mbw {
                 let (bx, by) = (mx * 16, my * 16);
                 let o = by * w + bx;
                 let zero = sad(&cur.y.data[o..], w, &refr.y.data[o..], w);
                 let mut best = (zero, 0i32, 0i32);
+                if matches!(opts.search, 2 | 3) {
+                    int_mv[my * mbw + mx] = rx_mv[my * mbw + mx];
+                    int_sad[my * mbw + mx] = zero;
+                    continue;
+                }
+                if matches!(opts.search, 1 | 4) && pred != Pred::Zero {
+                    let k = my * mbw + mx;
+                    let mut cands: Vec<(i32, i32)> = Vec::with_capacity(8);
+                    let q = |m: (i32, i32)| ((m.0 as f32 / 4.0).round() as i32, (m.1 as f32 / 4.0).round() as i32);
+                    if mx > 0 {
+                        cands.push(q(int_mv[k - 1]));
+                    }
+                    if my > 0 {
+                        cands.push(q(int_mv[k - mbw]));
+                        if mx + 1 < mbw {
+                            cands.push(q(int_mv[k - mbw + 1]));
+                        }
+                    }
+                    cands.push(q(prev_mv_field[k]));
+                    let mut test = |dx: i32, dy: i32, best: &mut (u32, i32, i32)| {
+                        let (x, y) = (bx as i32 + dx, by as i32 + dy);
+                        if x < 0 || y < 0 || x + 16 > w as i32 || y + 16 > h as i32 || (dx, dy) == (best.1, best.2) {
+                            return;
+                        }
+                        run.me_pos += 1;
+                        let s = sad(&cur.y.data[o..], w, &refr.y.data[y as usize * w + x as usize..], w);
+                        if s < best.0 || (s == best.0 && dx.abs() + dy.abs() < best.1.abs() + best.2.abs()) {
+                            *best = (s, dx, dy);
+                        }
+                    };
+                    for c in cands {
+                        test(c.0, c.1, &mut best);
+                    }
+                    // Small diamond refinement until it stops improving (at most 4 rounds).
+                    for _ in 0..4 {
+                        let c = (best.1, best.2);
+                        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                            test(c.0 + dx, c.1 + dy, &mut best);
+                        }
+                        if (best.1, best.2) == c {
+                            break;
+                        }
+                    }
+                    int_mv[k] = (best.1 * 4, best.2 * 4);
+                    int_sad[k] = best.0;
+                    if opts.search == 4 {
+                        // Sub-pel offset per axis from a parabola through the
+                        // SADs at -1, 0, +1 (4 extra integer SADs, no interpolation).
+                        let mut at = |dx: i32, dy: i32| -> Option<f32> {
+                            let (x, y) = (bx as i32 + dx, by as i32 + dy);
+                            if x < 0 || y < 0 || x + 16 > w as i32 || y + 16 > h as i32 {
+                                return None;
+                            }
+                            run.me_pos += 1;
+                            Some(sad(&cur.y.data[o..], w, &refr.y.data[y as usize * w + x as usize..], w) as f32)
+                        };
+                        let c = best.0 as f32;
+                        let frac = |m: Option<f32>, p: Option<f32>| -> i32 {
+                            match (m, p) {
+                                (Some(m), Some(p)) if m + p - 2.0 * c > 0.0 => {
+                                    (((m - p) / (2.0 * (m + p - 2.0 * c))) * 4.0).round().clamp(-2.0, 2.0) as i32
+                                }
+                                _ => 0,
+                            }
+                        };
+                        let fx = frac(at(best.1 - 1, best.2), at(best.1 + 1, best.2));
+                        let fy = frac(at(best.1, best.2 - 1), at(best.1, best.2 + 1));
+                        int_mv[k] = (best.1 * 4 + fx, best.2 * 4 + fy);
+                    }
+                    continue;
+                }
                 if pred != Pred::Zero {
                     for dy in -16i32..=16 {
                         for dx in -16i32..=16 {
@@ -1284,6 +1417,9 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
                 let med = |p: i32, q2: i32, r: i32| p.max(q2).min(p.min(q2).max(r));
                 let spatial = (med(a.0, b.0, cc.0), med(a.1, b.1, cc.1));
                 let mut cands = vec![spatial];
+                if matches!(opts.search, 2 | 3) {
+                    cands.insert(0, rx_mv[my * mbw + mx]);
+                }
                 if let Pred::Mvp(m) = pred {
                     let k = my * mbw + mx;
                     if m & 1 != 0 {
@@ -1321,7 +1457,7 @@ fn encode(frames: &[Frame], pred: Pred, q: f32, opts: Opts) -> Run {
                         }
                     }
                 }
-                if pred.subpel() {
+                if pred.subpel() && !matches!(opts.search, 2 | 4) {
                     for step in [2, 1] {
                         let centre = mv;
                         for dy in -1..=1 {
@@ -1775,7 +1911,7 @@ fn gap_json(r: &Run, frames: &[Frame], nf: f64) -> String {
     let mbs = ((frames[0].y.width / 16) * (frames[0].y.height / 16)) as f64 * nf;
     let ctx: Vec<String> = gap::CONTEXT_NAMES.iter().zip(g.bits()).map(|(n, b)| format!("\"{n}\":{:.1}", b / nf)).collect();
     format!(
-        "{{\"adaptive\":{{{}}},\"slb\":{:.1},\"split\":[{:.1},{:.1},{:.1}],\"wmse\":{:.4},\"c_out_frac\":{:.4},\"me_pos_mb\":{:.1},\"pred_mb\":{:.2},\"xform_mb\":{:.2},\"symbols\":{:.0}}}",
+        "{{\"adaptive\":{{{}}},\"slb\":{:.1},\"split\":[{:.1},{:.1},{:.1}],\"wmse\":{:.4},\"c_out_frac\":{:.4},\"me_pos_mb\":{:.1},\"rx_pos_mb\":{:.1},\"pred_mb\":{:.2},\"xform_mb\":{:.2},\"symbols\":{:.0}}}",
         ctx.join(","),
         g.shannon_lower_bound() / nf,
         g.split_bits[0] / nf,
@@ -1784,6 +1920,7 @@ fn gap_json(r: &Run, frames: &[Frame], nf: f64) -> String {
         g.weighted_mse(),
         g.n_c_out as f64 / (g.n_c_in + g.n_c_out).max(1) as f64,
         r.me_pos as f64 / mbs,
+        r.rx_pos as f64 / mbs,
         r.pred_evals.get() as f64 / mbs,
         r.xforms as f64 / mbs,
         g.symbols as f64 / nf,
